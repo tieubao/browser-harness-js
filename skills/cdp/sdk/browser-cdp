@@ -7,7 +7,10 @@
 // stays on `browser-harness-js` (events, recordings, learnings, typed 652-method SDK).
 // Zero dependencies: Node >= 22 ships fetch + WebSocket.
 //
-//   browser-cdp open <url> [waitMs]        new tab; prints URL, TITLE, TARGET, then body text
+//   browser-cdp open <url> [waitMs] [--background]
+//                                          new tab; prints URL, TITLE, TARGET, then body text
+//                                          (--background creates the tab via Target.createTarget
+//                                          without stealing window focus)
 //   browser-cdp read <targetId> [waitMs]   same dump for an existing tab
 //   browser-cdp eval <targetId> <js>       evaluate an expression in the tab, print JSON
 //                                          (<js> of "-" reads the expression from stdin, so
@@ -105,9 +108,9 @@ async function clickAt(ws, x, y) {
   await ws.rpc("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
   await ws.rpc("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
 }
-async function dump(t) {
+async function dump(t, waitMs = wait) {
   const ws = await connect(t);
-  await new Promise((r) => setTimeout(r, wait));
+  await new Promise((r) => setTimeout(r, waitMs));
   const v = await evalIn(ws, "JSON.stringify({url: location.href, title: document.title, text: document.body ? document.body.innerText : ''})");
   ws.close();
   const p = JSON.parse(v);
@@ -120,9 +123,35 @@ async function dump(t) {
 
 const commands = {
   async open() {
-    if (!arg) throw new Error("open needs a url");
-    const res = await fetch(`${base}/json/new?${encodeURIComponent(arg)}`, { method: "PUT" });
-    await dump(await res.json());
+    const rest = process.argv.slice(3);
+    const background = rest.includes("--background");
+    const [url, waitArg] = rest.filter((x) => x !== "--background");
+    if (!url) throw new Error("open needs a url");
+    const waitMs = Number(waitArg || 6000);
+    if (!background) {
+      const res = await fetch(`${base}/json/new?${encodeURIComponent(url)}`, { method: "PUT" });
+      await dump(await res.json(), waitMs);
+      return;
+    }
+    const ver = await (await fetch(`${base}/json/version`)).json();
+    if (!ver?.webSocketDebuggerUrl) throw new Error("browser /json/version missing webSocketDebuggerUrl");
+    const bws = await connect({ webSocketDebuggerUrl: ver.webSocketDebuggerUrl });
+    let targetId;
+    try {
+      ({ targetId } = await bws.rpc("Target.createTarget", { url, background: true }));
+    } finally {
+      bws.close();
+    }
+    if (!targetId) throw new Error("Target.createTarget returned no targetId");
+    const deadline = Date.now() + 2000;
+    let t;
+    for (;;) {
+      t = (await targets()).find((x) => x.id === targetId);
+      if (t || Date.now() >= deadline) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (!t) throw new Error(`target not found: ${targetId}`);
+    await dump(t, waitMs);
   },
   async read() { await dump(await target(arg)); },
   async eval() {
@@ -222,7 +251,7 @@ const commands = {
 };
 
 if (!commands[cmd]) {
-  console.error("usage: browser-cdp open <url> [waitMs] | read <targetId> [waitMs] | eval <targetId> <js|-> | click <targetId> <x> <y> | click-el <targetId> <js|-> | pdf <targetId> <out.pdf> [--force] | shot <url-substring-or-targetId> <out.png> [--full-page] | close <targetId> | list | learn new <short-id> --domains a,b [--name \"...\"] | learn list");
+  console.error("usage: browser-cdp open <url> [waitMs] [--background] | read <targetId> [waitMs] | eval <targetId> <js|-> | click <targetId> <x> <y> | click-el <targetId> <js|-> | pdf <targetId> <out.pdf> [--force] | shot <url-substring-or-targetId> <out.png> [--full-page] | close <targetId> | list | learn new <short-id> --domains a,b [--name \"...\"] | learn list");
   process.exit(64);
 }
 commands[cmd]().catch((e) => { console.error(e.message); process.exit(e.exitCode || 1); });

@@ -27,7 +27,8 @@ Three date groups reuse `traveller-0-input-day`, `-month` and `-year`. In docume
 ## Comboboxes
 
 - Set the value, dispatch an `input` event; the list filters and shows `mat-option`. Click the option.
-- `countryCode` shows only digits after you type a digit: type `8`, then pick `84`. 
+- `countryCode` shows only digits after you type a digit: type `8`, then pick `84`.
+- Da Nang is indexed without spaces as `DANANG` (`VIETNAM, DANANG, DANANG`), not `DA NANG`.
 
 ## Radios
 

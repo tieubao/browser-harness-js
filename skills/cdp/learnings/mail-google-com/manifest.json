@@ -125,6 +125,19 @@
       },
       "returns": {"type": "object", "description": "{saved: [{name, mime, bytes, path}], found: number of unique download_url chips seen} on a hit; {stop:\"no-results\", hint} when the search returns nothing; {stop:\"no-thread-id\", hint} when the first row has no data-legacy-thread-id"}
     },
+    "exportThreadHtml": {
+      "description": "Open a Gmail search in a background tab, take the first row's data-legacy-thread-id, navigate to the thread, real-click \"Expand all\" when present, extract subject (h2.hP / document.title), sender (.gD), date (.g3), and all expanded .a3s HTML bodies, strip invisible/1x1 tracking pixels when stripTrackingPixels is true, inline visible images as data URIs (canvas with credentials:'include' fetch fallback) when inlineImages is true, and write a self-contained print-ready HTML document to outPath. Side effect: opening a thread marks its unread messages read; writes outPath (creating parent directories).",
+      "path": "tools/mail-google-com.mjs",
+      "callable": "exportThreadHtml",
+      "args": {
+        "authuser": {"type": "number", "required": false, "description": "default 0"},
+        "query": {"type": "string", "required": true, "description": "Gmail search operators that should resolve to one thread (the first row is used)"},
+        "outPath": {"type": "string", "required": true, "description": "absolute output .html file path; parent directories are created when missing"},
+        "inlineImages": {"type": "boolean", "required": false, "description": "default true; convert visible <img> tags to data URIs for offline rendering"},
+        "stripTrackingPixels": {"type": "boolean", "required": false, "description": "default true; remove 0x0, 1x1, hidden, or known tracking pixel <img> tags"}
+      },
+      "returns": {"type": "object", "description": "{path, subject, from, date, bytes, messageCount, strippedPixels, inlinedImages} on a hit; {stop:\"no-results\"|\"no-thread-id\"|\"no-messages\", hint} otherwise"}
+    },
     "composeDraft": {
       "description": "Open a prefilled compose (view=cm) with To/Cc/Bcc/Subject/Body and optional attachments. Never sends -- Gmail auto-saves the open compose as a draft. Returns a readback to verify before any further action.",
       "path": "tools/mail-google-com.mjs",

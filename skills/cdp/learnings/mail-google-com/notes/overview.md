@@ -22,6 +22,8 @@ await learnings("mail-google-com", "accountEmail", { authuser: 0 })
 await learnings("mail-google-com", "readThread", { query: "subject:\"Invoice #123\"" })
 await learnings("mail-google-com", "downloadAttachments", { query: "subject:\"Invoice #123\"", outDir: "/abs/dir", match: "\\.pdf$" })
 // -> { saved: [{ name, mime, bytes, path }], found }: first result thread, bytes fetched in-page with the session cookies
+await learnings("mail-google-com", "exportThreadHtml", { query: "subject:\"Singapore Arrival Card\"", outPath: "/abs/dir/sgac.html" })
+// -> { path, subject, from, date, bytes, messageCount, strippedPixels, inlinedImages }: clean standalone HTML of all expanded .a3s bodies for offline PDF rendering
 const draft = await learnings("mail-google-com", "composeDraft", {
   to: "someone@example.com", subject: "Subject", body: "Body text",
   attachments: ["/absolute/path/to/file.pdf"],
@@ -183,6 +185,7 @@ await learnings("mail-google-com", "forwardMessage", { query: "subject:\"Invoice
 - **`openDraft` handles standalone drafts only.** Three live thread rows (they carry `data-legacy-last-non-draft-message-id`, taken to be reply drafts) had neither attribute, so they return `no-draft-row`. The subject match is exact. With another compose already open in a reused tab, the follow-up verbs may act on that one.
 - **A compose in a hidden tab may not save.** `composeDraft` then `saveDraftNow` left no draft while the tab reported `visibilityState: hidden`. A second run with focus emulation on, a kept body space and a longer wait did save. Cause unknown: the hidden tab, the net-zero space plus Backspace edit, or closing about 6s after the save. Confirm with `searchRows` (`in:drafts`) before closing the tab.
 - **Live status.** `exportThread` ran live on a one-message newsletter, by `query` and by `threadId`. `openDraft` ran live end to end on a throwaway standalone draft (open and readback), and to `no-draft-row` on a missing subject.
+- **Standalone HTML export (`exportThreadHtml`).** For attachment-less HTML confirmations (such as SGAC acknowledgements) that need clean offline PDF rendering, `exportThreadHtml` uses the same background-tab search, `data-legacy-thread-id` navigation, and "Expand all" flow as `downloadAttachments`. It clones each `.a3s` body, strips invisible/0x0/1x1 and known tracking pixels (`stripTrackingPixels: true`), inlines visible images as data URIs via canvas with a `credentials: 'include'` fetch fallback (`inlineImages: true`), HTML-escapes the extracted header metadata (`h2.hP`/`document.title`, `.gD`, `.g3`), and wraps all messages in an A4 print-ready HTML document at `outPath`. Verified with unit tests (synthetic DOM + mocked `ctx`); not yet run live.
 
 ## Concurrency
 

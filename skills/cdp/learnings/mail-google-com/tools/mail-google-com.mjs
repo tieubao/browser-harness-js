@@ -275,7 +275,7 @@ const ACCOUNT_EMAIL_JS = `(() => {
   return pick(document.title);
 })()`;
 
-export const _testPageJs = { LIST_ROWS_JS, ACCOUNT_EMAIL_JS };
+export const _testPageJs = { LIST_ROWS_JS, ACCOUNT_EMAIL_JS, buildExtractThreadHtmlJs };
 
 export async function accountEmail(ctx, { authuser = 0 } = {}) {
   const url = `https://mail.google.com/mail/u/${authuser}/#inbox`;
@@ -487,6 +487,338 @@ export async function downloadAttachments(ctx, { authuser = 0, query, outDir, ma
       saved.push({ name, mime, bytes: fs.statSync(file).size, path: file });
     }
     return { saved, found: urls.length };
+  } finally {
+    ctx.session.Target.closeTarget({ targetId }).catch(() => {});
+  }
+}
+
+const TRACKING_URL_RE = /mailtrack\.io\/|sendgrid\.net\/wf\/open|list-manage\.com\/track\/open|mandrillapp\.com\/track\/open|t\.sidekickopen|track\.hubspot|emltrk\.com\/|\/(?:open|pixel|beacon)\.(?:gif|png)(?:\?|$)|[?&](?:pixel|tracking_pixel|open_track)=/i;
+const TRACKING_ATTR_NAME_RE = /^data-(?:tracking|pixel|beacon|open-?track|mailtrack)/i;
+const TRACKING_CLASS_RE = /\b(?:tracking[-_]?pixel|open[-_]?track(?:ing)?|mail[-_]?beacon|pixel[-_]?track)\b/i;
+
+export function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function parsePx(raw) {
+  const m = String(raw ?? "").trim().match(/^([0-9]+(?:\.[0-9]+)?)(?:px)?$/i);
+  return m ? Number(m[1]) : null;
+}
+
+function parseCssPx(styleText, prop) {
+  const re = new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)\\s*(?:px)?\\s*(?:!important)?\\s*(?:;|$)`, "i");
+  const m = String(styleText ?? "").match(re);
+  return m ? Number(m[1]) : null;
+}
+
+function parseHtmlAttrs(tag) {
+  const attrs = new Map();
+  const inner = tag.replace(/^<img\b/i, "").replace(/\/?>$/, "");
+  const re = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let m;
+  while ((m = re.exec(inner))) {
+    attrs.set(m[1].toLowerCase(), m[2] ?? m[3] ?? m[4] ?? "");
+  }
+  return attrs;
+}
+
+function isTrackingImgTag(tag) {
+  const attrs = parseHtmlAttrs(tag);
+  if (attrs.has("hidden")) return true;
+  for (const name of attrs.keys()) {
+    if (TRACKING_ATTR_NAME_RE.test(name)) return true;
+  }
+  const clsId = `${attrs.get("class") || ""} ${attrs.get("id") || ""}`;
+  if (TRACKING_CLASS_RE.test(clsId)) return true;
+  const style = attrs.get("style") || "";
+  if (
+    /\bdisplay\s*:\s*none\b/i.test(style) ||
+    /\bvisibility\s*:\s*hidden\b/i.test(style) ||
+    /(?:^|;)\s*opacity\s*:\s*0(?:\.0+)?\s*(?:!important)?\s*(?:;|$)/i.test(style)
+  ) {
+    return true;
+  }
+  const attrW = parsePx(attrs.get("width"));
+  const attrH = parsePx(attrs.get("height"));
+  const cssW = parseCssPx(style, "width");
+  const cssH = parseCssPx(style, "height");
+  if (attrW === 0 || attrH === 0 || cssW === 0 || cssH === 0) return true;
+  const w = cssW !== null ? cssW : attrW;
+  const h = cssH !== null ? cssH : attrH;
+  if (w !== null && h !== null && w <= 1 && h <= 1) return true;
+  const src = attrs.get("src") || "";
+  if (src && !/^data:/i.test(src) && TRACKING_URL_RE.test(src)) return true;
+  return false;
+}
+
+export function stripTrackingPixelsHtml(html) {
+  let stripped = 0;
+  const cleaned = String(html ?? "").replace(/<img\b(?:"[^"]*"|'[^']*'|[^'">])*>/gi, (tag) => {
+    if (isTrackingImgTag(tag)) {
+      stripped++;
+      return "";
+    }
+    return tag;
+  });
+  return { html: cleaned, stripped };
+}
+
+export function wrapThreadHtml({ subject = "", from = "", date = "", bodies = [] } = {}) {
+  const safeSubject = escapeHtml(subject);
+  const safeFrom = escapeHtml(from);
+  const safeDate = escapeHtml(date);
+  const metaRows = [];
+  if (safeFrom) metaRows.push(`    <div><strong>From:</strong> ${safeFrom}</div>`);
+  if (safeDate) metaRows.push(`    <div><strong>Date:</strong> ${safeDate}</div>`);
+  const bodyHtml = bodies
+    .map((html) => `  <section class="email-message">\n${html}\n  </section>`)
+    .join("\n");
+  return [
+    "<!DOCTYPE html>",
+    '<html lang="en">',
+    "<head>",
+    '  <meta charset="utf-8">',
+    `  <title>${safeSubject || "Email"}</title>`,
+    "  <style>",
+    "    @page { size: A4; margin: 14mm; }",
+    '    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #111; line-height: 1.45; margin: 0; padding: 0; }',
+    "    .email-header { border-bottom: 1px solid #d0d7de; padding-bottom: 10px; margin-bottom: 16px; }",
+    "    .email-header h1 { font-size: 18px; margin: 0 0 8px 0; line-height: 1.3; }",
+    "    .email-meta { font-size: 13px; color: #444; }",
+    "    .email-meta div { margin: 2px 0; }",
+    "    .email-message { margin-bottom: 20px; }",
+    "    .email-message + .email-message { border-top: 1px solid #d0d7de; padding-top: 16px; }",
+    "    table { border-collapse: collapse; }",
+    "    td { padding: 6px 10px; vertical-align: top; }",
+    "    img { max-width: 100%; height: auto; }",
+    "  </style>",
+    "</head>",
+    "<body>",
+    '  <header class="email-header">',
+    `    <h1>${safeSubject || "(No subject)"}</h1>`,
+    ...(metaRows.length ? ['    <div class="email-meta">', ...metaRows, "    </div>"] : []),
+    "  </header>",
+    bodyHtml,
+    "</body>",
+    "</html>",
+    "",
+  ].join("\n");
+}
+
+function buildExtractThreadHtmlJs({ inlineImages = true, stripTrackingPixels = true } = {}) {
+  return `(async () => {
+    const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+    const attr = (el, name) => (el && el.getAttribute ? (el.getAttribute(name) || '') : '');
+    const parsePx = (raw) => {
+      const m = String(raw || '').trim().match(/^([0-9]+(?:\\.[0-9]+)?)(?:px)?$/i);
+      return m ? Number(m[1]) : null;
+    };
+    const parseCssPx = (styleText, prop) => {
+      const re = new RegExp('(?:^|;)\\\\s*' + prop + '\\\\s*:\\\\s*([0-9]+(?:\\\\.[0-9]+)?)\\\\s*(?:px)?\\\\s*(?:!important)?\\\\s*(?:;|$)', 'i');
+      const m = String(styleText || '').match(re);
+      return m ? Number(m[1]) : null;
+    };
+    const trackingUrlRe = ${TRACKING_URL_RE.toString()};
+    const trackingAttrRe = ${TRACKING_ATTR_NAME_RE.toString()};
+    const trackingClassRe = ${TRACKING_CLASS_RE.toString()};
+    const isTrackingPixel = (img) => {
+      if (img.hidden || (img.hasAttribute && img.hasAttribute('hidden'))) return true;
+      const attrs = img.attributes ? [...img.attributes] : [];
+      if (attrs.some((a) => trackingAttrRe.test(a.name))) return true;
+      const clsId = (attr(img, 'class') || img.className || '') + ' ' + (attr(img, 'id') || img.id || '');
+      if (trackingClassRe.test(clsId)) return true;
+      const styleText = attr(img, 'style');
+      if (
+        /\\bdisplay\\s*:\\s*none\\b/i.test(styleText) ||
+        /\\bvisibility\\s*:\\s*hidden\\b/i.test(styleText) ||
+        /(?:^|;)\\s*opacity\\s*:\\s*0(?:\\.0+)?\\s*(?:!important)?\\s*(?:;|$)/i.test(styleText)
+      ) return true;
+      const inlineDisplay = ((img.style && img.style.display) || '').replace(/\\s+/g, '').toLowerCase();
+      const inlineVis = ((img.style && img.style.visibility) || '').replace(/\\s+/g, '').toLowerCase();
+      if (inlineDisplay === 'none' || inlineVis === 'hidden') return true;
+      if (typeof getComputedStyle === 'function') {
+        try {
+          const cs = getComputedStyle(img);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) return true;
+        } catch (_) {}
+      }
+      const attrW = parsePx(attr(img, 'width'));
+      const attrH = parsePx(attr(img, 'height'));
+      const cssW = parseCssPx(styleText, 'width') ?? parsePx(img.style && img.style.width);
+      const cssH = parseCssPx(styleText, 'height') ?? parsePx(img.style && img.style.height);
+      if (attrW === 0 || attrH === 0 || cssW === 0 || cssH === 0) return true;
+      const w = cssW !== null ? cssW : attrW;
+      const h = cssH !== null ? cssH : attrH;
+      if (w !== null && h !== null && w <= 1 && h <= 1) return true;
+      const nw = Number(img.naturalWidth || 0);
+      const nh = Number(img.naturalHeight || 0);
+      if (img.complete && nw > 0 && nh > 0 && nw <= 1 && nh <= 1) return true;
+      if (typeof img.getBoundingClientRect === 'function') {
+        const r = img.getBoundingClientRect();
+        if (r && r.width <= 1 && r.height <= 1 && !(nw > 1 || nh > 1) && (r.width > 0 || r.height > 0 || (img.complete && nw <= 1 && nh <= 1))) return true;
+      }
+      const src = attr(img, 'src') || img.src || '';
+      if (src && !/^data:/i.test(src) && trackingUrlRe.test(src)) return true;
+      return false;
+    };
+    const inlineImg = async (liveImg, cloneImg) => {
+      const src = liveImg.currentSrc || attr(liveImg, 'src') || liveImg.src || '';
+      if (!src || /^data:/i.test(src)) return false;
+      let dataUri = '';
+      if (liveImg.complete && liveImg.naturalWidth > 0 && liveImg.naturalHeight > 0 && typeof document.createElement === 'function') {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = liveImg.naturalWidth;
+          canvas.height = liveImg.naturalHeight;
+          const c2d = canvas.getContext && canvas.getContext('2d');
+          if (c2d) {
+            c2d.drawImage(liveImg, 0, 0);
+            const url = canvas.toDataURL('image/png');
+            if (url && url.startsWith('data:image/')) dataUri = url;
+          }
+        } catch (_) {}
+      }
+      if (!dataUri && typeof fetch === 'function') {
+        const ac = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = ac ? setTimeout(() => ac.abort(), 5000) : null;
+        try {
+          const resp = await fetch(src, ac ? { credentials: 'include', signal: ac.signal } : { credentials: 'include' });
+          if (resp && resp.ok) {
+            const ct = ((resp.headers && resp.headers.get && resp.headers.get('content-type')) || '').split(';')[0].trim();
+            if (!ct || /^image\\//i.test(ct) || ct === 'application/octet-stream') {
+              const mime = ct || 'image/png';
+              const buf = await resp.arrayBuffer();
+              const u = new Uint8Array(buf);
+              let bin = '';
+              for (let j = 0; j < u.length; j += 0x8000) {
+                bin += String.fromCharCode.apply(null, u.subarray(j, j + 0x8000));
+              }
+              dataUri = 'data:' + mime + ';base64,' + btoa(bin);
+            }
+          }
+        } catch (_) {} finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
+      if (!dataUri) return false;
+      if (cloneImg.setAttribute) cloneImg.setAttribute('src', dataUri);
+      else cloneImg.src = dataUri;
+      if (cloneImg.removeAttribute) cloneImg.removeAttribute('srcset');
+      return true;
+    };
+
+    const subjectEl = document.querySelector('h2.hP');
+    const cleanTitle = (document.title || '')
+      .replace(/^(?:Gmail|.*? Mail)\\s*-\\s*/, '')
+      .replace(/\\s*-\\s*[^-\\s]+@[^-\\s]+\\s*-\\s*(?:Gmail|.*? Mail)\\s*$/, '');
+    const subject = norm(subjectEl ? subjectEl.textContent : cleanTitle);
+
+    const fromEl = document.querySelector('.gD');
+    const fromEmail = norm(attr(fromEl, 'email'));
+    const fromName = norm(attr(fromEl, 'name') || (fromEl && fromEl.textContent));
+    const from = fromEmail ? (fromName && fromName !== fromEmail ? fromName + ' <' + fromEmail + '>' : fromEmail) : fromName;
+
+    const dateEl = document.querySelector('.g3');
+    const date = norm(attr(dateEl, 'title') || (dateEl && dateEl.textContent));
+
+    const strip = ${stripTrackingPixels ? "true" : "false"};
+    const doInline = ${inlineImages ? "true" : "false"};
+    let strippedPixels = 0;
+    let inlinedImages = 0;
+    const bodies = [];
+    for (const msgEl of [...document.querySelectorAll('.a3s')]) {
+      if (msgEl.parentElement && typeof msgEl.parentElement.closest === 'function' && msgEl.parentElement.closest('.a3s')) continue;
+      const clone = msgEl.cloneNode(true);
+      const liveImgs = [...msgEl.querySelectorAll('img')];
+      const cloneImgs = [...clone.querySelectorAll('img')];
+      for (let i = 0; i < cloneImgs.length; i++) {
+        const liveImg = liveImgs[i] || cloneImgs[i];
+        const cloneImg = cloneImgs[i];
+        if (strip && isTrackingPixel(liveImg)) {
+          if (cloneImg.remove) cloneImg.remove();
+          else if (cloneImg.parentElement && cloneImg.parentElement.removeChild) cloneImg.parentElement.removeChild(cloneImg);
+          strippedPixels++;
+          continue;
+        }
+        if (doInline && await inlineImg(liveImg, cloneImg)) inlinedImages++;
+      }
+      bodies.push(clone.innerHTML || '');
+    }
+    return JSON.stringify({ subject, from, date, bodies, strippedPixels, inlinedImages });
+  })()`;
+}
+
+// Same search + background-tab + thread-URL + expand-all mechanics as downloadAttachments and
+// readThread. Clones each expanded .a3s body, optionally strips invisible/1x1 tracking pixels and
+// inlines visible <img> elements as data URIs, then wraps the result in a print-ready HTML file.
+export async function exportThreadHtml(ctx, { authuser = 0, query, outPath, inlineImages = true, stripTrackingPixels = true } = {}) {
+  if (!query) throw new Error("exportThreadHtml: query is required");
+  if (!outPath || !path.isAbsolute(outPath)) throw new Error("exportThreadHtml: outPath must be an absolute path");
+  const url = `https://mail.google.com/mail/u/${authuser}/#search/${encodeURIComponent(query)}`;
+  const { targetId } = await ctx.session.Target.createTarget({ url, background: true });
+  try {
+    const tab = await attachTab(ctx, targetId);
+    await wait(9000);
+
+    const threadId = await evaluate(tab, `(() => {
+      const row = document.querySelector('tr.zA');
+      if (!row) return null;
+      const el = row.matches('[data-legacy-thread-id]') ? row : row.querySelector('[data-legacy-thread-id]');
+      return el ? el.getAttribute('data-legacy-thread-id') : '';
+    })()`);
+    if (threadId === null || threadId === undefined) return { stop: "no-results", hint: `no rows for query ${query}` };
+    if (!threadId) return { stop: "no-thread-id", hint: "first row has no data-legacy-thread-id descendant" };
+    await tab.send("Page.enable");
+    await tab.send("Page.navigate", { url: `${url}/${encodeURIComponent(threadId)}` });
+    await wait(5000);
+
+    const expandRect = JSON.parse((await evaluate(tab, `JSON.stringify((() => {
+      const btn = document.querySelector('[aria-label="Expand all"]');
+      return btn ? btn.getBoundingClientRect() : null;
+    })())`)) || "null");
+    if (expandRect) {
+      await clickRect(tab, expandRect);
+      await wait(2000);
+    }
+
+    if (inlineImages) {
+      await pollUntil(tab, "[...document.querySelectorAll('.a3s img')].every((i) => i.complete)", 5000, 500);
+    }
+
+    const extracted = JSON.parse((await evaluate(tab, buildExtractThreadHtmlJs({ inlineImages, stripTrackingPixels }))) || "{}");
+    const rawBodies = Array.isArray(extracted.bodies) ? extracted.bodies : [];
+    if (!rawBodies.length) return { stop: "no-messages", hint: "no .a3s message bodies rendered in thread" };
+
+    let strippedPixels = Number(extracted.strippedPixels) || 0;
+    const bodies = rawBodies.map((body) => {
+      if (!stripTrackingPixels) return String(body || "");
+      const cleaned = stripTrackingPixelsHtml(body);
+      strippedPixels += cleaned.stripped;
+      return cleaned.html;
+    });
+
+    const subject = String(extracted.subject || "");
+    const from = String(extracted.from || "");
+    const date = String(extracted.date || "");
+    const html = wrapThreadHtml({ subject, from, date, bodies });
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, html, "utf8");
+    const bytes = fs.statSync(outPath).size;
+    return {
+      path: outPath,
+      subject,
+      from,
+      date,
+      bytes,
+      messageCount: bodies.length,
+      strippedPixels,
+      inlinedImages: Number(extracted.inlinedImages) || 0,
+    };
   } finally {
     ctx.session.Target.closeTarget({ targetId }).catch(() => {});
   }

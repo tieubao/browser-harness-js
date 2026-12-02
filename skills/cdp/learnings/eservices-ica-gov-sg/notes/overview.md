@@ -2,7 +2,7 @@
 
 Notes only, no tools. The Singapore Arrival Card (SGAC) form at `eservices.ica.gov.sg/sgarrivalcard`, which redirects to `/arrivalcard/sgac`. Angular Material.
 
-STOP RULE: this is a government declaration. Never press the final submit on the user's behalf. Fill, review, and hand over.
+STOP RULE: this is a government declaration. Never touch `altcha-checkbox-*` or press the final Submit on the user's behalf. Fill, review, and hand over.
 
 Submission is allowed within 3 days before arrival.
 
@@ -18,7 +18,7 @@ For a visitor, click "Fill in Manually". There are two such buttons; the visitor
 
 ## Field ids
 
-Pattern `traveller-0-input-<name>`, names: `fullName` (given name, then surname), `passportNumber`, `emailAddress`, `mobileNumber`, `nationality`, `placeOfBirth`, `placeOfResidence`, `countryCode`, `lastCity`, `purposeOfTravel`, `nextCity`, `flightCode`, `flightNumber`.
+Pattern `traveller-0-input-<name>`, names: `fullName` (given name, then surname), `passportNumber`, `emailAddress`, `mobileNumber`, `nationality`, `placeOfBirth`, `placeOfResidence`, `countryCode`, `lastCity`, `purposeOfTravel`, `nextCity`, `flightCode`, `flightNumber`, `nameOfHotel`.
 
 ## Date groups share ids
 
@@ -27,6 +27,8 @@ Three date groups reuse `traveller-0-input-day`, `-month` and `-year`. In docume
 ## Comboboxes
 
 - Set the value, dispatch an `input` event; the list filters and shows `mat-option`. Click the option.
+- **Step 2 comboboxes (`traveller-0-input-flightCode` and `traveller-0-input-nameOfHotel`) ignore plain `Event('input')`** and leave all alphabetical `mat-option`s unfiltered. Dispatch `new InputEvent('input', { bubbles: true, data: query, inputType: 'insertText' })` followed by `new KeyboardEvent('keyup', { bubbles: true })` so Angular filters the list.
+- Always verify that the `mat-option` text matches the target string before clicking; never fall back to `opts[0]`.
 - `countryCode` shows only digits after you type a digit: type `8`, then pick `84`.
 - Da Nang is indexed without spaces as `DANANG` (`VIETNAM, DANANG, DANANG`), not `DA NANG`.
 
@@ -41,5 +43,5 @@ A yellow fever country question appears only after the first Next. Re-scan the p
 ## Page 2
 
 - Mode of travel: AIR, then COMMERCIAL FLIGHT, then the airline (type like `SCOOT (TR)`, pick the option) plus the flight number.
-- Accommodation type is also asked here.
-- Review every value, then stop before final submit.
+- Accommodation type is also asked here; `traveller-0-input-nameOfHotel` uses the same `InputEvent` + `KeyboardEvent('keyup')` filtering rule and exact `mat-option` match check above.
+- Review every value, then stop before `altcha-checkbox-*` and final Submit.

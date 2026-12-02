@@ -1,0 +1,6 @@
+{
+  "id": "vietjetair-com",
+  "name": "Vietjet Air (vietjetair.com booking flow)",
+  "domains": ["www.vietjetair.com"],
+  "notes": ["notes/overview.md"]
+}

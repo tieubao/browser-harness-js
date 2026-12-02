@@ -71,7 +71,7 @@
       "returns": {"type": "object", "description": "{targetId, to, subject, from:[...values], signature: text of the signature block, empty if none} on success; {stop:reason} at the step that failed"}
     },
     "sendPreparedDraft": {
-      "description": "WRITE, irreversible. Click Send on a draft opened by prepareDraftAs, composeDraft, openDraft, replyInThread, or forwardMessage. Refuses unless confirm:true: this is the point past which the message is outward and cannot be recalled, so the caller must have already read back the draft and gotten the human's explicit go-ahead. If clicking Send leaves an in-thread reply compose open (input[name=from] still present and a visible inline reply editor open in the thread), it falls back to focusing the active compose editor, dispatching CDP Cmd+Enter (rawKeyDown + keyUp for Enter with modifiers: 4), and verifying both the visible \"Message sent\" toast and that the compose editor closes.",
+      "description": "WRITE, irreversible. Click Send on a draft opened by prepareDraftAs, composeDraft, openDraft, replyInThread, or forwardMessage. Refuses unless confirm:true: this is the point past which the message is outward and cannot be recalled, so the caller must have already read back the draft and gotten the human's explicit go-ahead. Before clicking Send, waits until visible [role=progressbar] count is 0, attachment links are loaded, and the Send button is not aria-disabled=\"true\", then scrolls Send into view (scrollIntoView center/instant) before reading its bounding rect and dispatching CDP mouse events. If clicking Send leaves an in-thread reply compose open (input[name=from] still present and a visible inline reply editor open in the thread), it falls back to focusing the active compose editor, dispatching CDP Cmd+Enter (rawKeyDown + keyUp for Enter with modifiers: 4), and verifying both the visible \"Message sent\" toast and that the compose editor closes.",
       "path": "tools/mail-google-com.mjs",
       "callable": "sendPreparedDraft",
       "args": {
@@ -79,7 +79,7 @@
         "confirm": {"type": "boolean", "required": true, "description": "must be true; a human has approved From/To/Subject"},
         "inThread": {"type": "boolean", "required": false, "description": "optional override for the in-thread Cmd+Enter fallback; omitted auto-detects an inline thread reply editor, true enables the fallback whenever a visible compose editor stays open, false disables the fallback"}
       },
-      "returns": {"type": "object", "description": "{sent: true} once the compose view closes after the Send click; {sent: true, method: \"cmd-enter\", toastVerified: true} when an in-thread reply recovered via Cmd+Enter with both the \"Message sent\" toast and closed editor verified; {stop:reason} otherwise (including {stop:\"compose-still-open-after-send\", fallback:\"cmd-enter\", toastSeen, composeClosed} when the fallback did not verify both)"}
+      "returns": {"type": "object", "description": "{sent: true} once the compose view closes after the Send click; {sent: true, method: \"cmd-enter\", toastVerified: true} when an in-thread reply recovered via Cmd+Enter with both the \"Message sent\" toast and closed editor verified; {stop:reason} otherwise (including {stop:\"attachments-still-uploading\", visibleProgressbars, pendingChips, sendDisabled, missingExpected} or {stop:\"compose-still-open-after-send\", fallback:\"cmd-enter\", toastSeen, composeClosed})"}
     },
     "verifySent": {
       "description": "Confirm a message reached Sent by searching in:sent to:<recipient> newer_than:<days>d and counting result rows.",
@@ -127,7 +127,7 @@
       "returns": {"type": "object", "description": "{saved: [{name, mime, bytes, path}], found: number of unique download_url chips seen} on a hit; {stop:\"no-results\", hint} when the search returns nothing; {stop:\"no-thread-id\", hint} when the first row has no data-legacy-thread-id"}
     },
     "composeDraft": {
-      "description": "Open a prefilled compose (view=cm) with To/Cc/Bcc/Subject/Body and optional attachments. Never sends -- Gmail auto-saves the open compose as a draft. Returns a readback to verify before any further action.",
+      "description": "Open a prefilled compose (view=cm) with To/Cc/Bcc/Subject/Body and optional attachments. Stages any iCloud Drive path (~/Library/Mobile Documents/) into a clean /tmp dir before DOM.setFileInputFiles and waits for uploads to finish (0 visible progressbars, attachment links loaded, Send enabled). Never sends -- Gmail auto-saves the open compose as a draft. Returns a readback to verify before any further action.",
       "path": "tools/mail-google-com.mjs",
       "callable": "composeDraft",
       "args": {
@@ -139,7 +139,7 @@
         "body": {"type": "string", "required": false},
         "attachments": {"type": "array", "required": false, "description": "absolute host file paths"}
       },
-      "returns": {"type": "object", "description": "{targetId, from, recipients: [data-hovercard-id values], subject, attachments: [filenames seen], body: first 200 chars}; {targetId, stop:\"no-file-input\"} if attachments were given but the file input was not found"}
+      "returns": {"type": "object", "description": "{targetId, from, recipients: [data-hovercard-id values], subject, attachments: [filenames seen], body: first 200 chars}; {targetId, stop:\"no-file-input\"|\"attachments-still-uploading\", ...} if attaching fails or stalls"}
     },
     "replaceDraftBody": {
       "description": "Replace the body of an already-open compose (targetId from composeDraft). Gmail's body enforces Trusted Types, so plain lines are written as real DOM text/<br> nodes (replaceChildren) and an HTML fragment goes through CDP DOM.setOuterHTML on a placeholder div, which bypasses Trusted Types because it is not a page-script innerHTML assignment.",
@@ -173,7 +173,7 @@
       "returns": {"type": "object", "description": "{length: number} body innerText length after the edit; {stop:reason} if the body editable or placeholder was not found"}
     },
     "replaceAttachments": {
-      "description": "Real-click every visible \"Remove...\" control (aria-label or data-tooltip starting with Remove) inside a chip whose text matches removeMatch until none remain, then attach files with DOM.setFileInputFiles on input[type=file][name=Filedata]. A leftover chip happened once, so the caller must read the returned list.",
+      "description": "Real-click every visible \"Remove...\" control (aria-label or data-tooltip starting with Remove) inside a chip whose text matches removeMatch until none remain, then attach files with DOM.setFileInputFiles on input[type=file][name=Filedata] (staging any iCloud Drive path into /tmp first and waiting for uploads to complete). A leftover chip happened once, so the caller must read the returned list.",
       "path": "tools/mail-google-com.mjs",
       "callable": "replaceAttachments",
       "args": {
@@ -181,10 +181,10 @@
         "files": {"type": "array", "required": false, "description": "absolute host file paths to attach after the removal; omit to only remove"},
         "removeMatch": {"type": "string", "required": false, "description": "regex source tested case-insensitively against the chip text, default \"\\.(pdf|docx|xlsx)\\b\" (every pdf, docx and xlsx chip)"}
       },
-      "returns": {"type": "object", "description": "{attachments: string[]} names of the visible chips after the run; {stop:\"no-file-input\"} if files were given but the file input was not found"}
+      "returns": {"type": "object", "description": "{attachments: string[]} names of the visible chips after the run; {stop:\"no-file-input\"|\"attachments-still-uploading\", ...} if files could not be attached or stalled"}
     },
     "replyInThread": {
-      "description": "Open the thread a Gmail search resolves to (first row's data-legacy-thread-id, navigate #search/<query>/<threadId>, then Target.activateTarget), real-click Reply (span.ams.bkH, after scrollIntoView), open Cc with Cmd+Shift+C when cc is given, write bodyLines at the TOP of the editor (above the signature and the quote) from DOM nodes only (Trusted Types blocks innerHTML), optionally remove the compose's own signature nodes (never ones inside .gmail_quote), bold the first occurrence of each substring in bold via Range + execCommand, attach files with DOM.setFileInputFiles on the LAST input[type=file][name=Filedata], then force an autosave with a space + Backspace in the editor and wait 6s. Never sends.",
+      "description": "Open the thread a Gmail search resolves to (first row's data-legacy-thread-id, navigate #search/<query>/<threadId>, then Target.activateTarget), real-click Reply (span.ams.bkH, after scrollIntoView), open Cc with Cmd+Shift+C when cc is given, write bodyLines at the TOP of the editor (above the signature and the quote) from DOM nodes only (Trusted Types blocks innerHTML), optionally remove the compose's own signature nodes (never ones inside .gmail_quote), bold the first occurrence of each substring in bold via Range + execCommand, attach files with DOM.setFileInputFiles on the LAST input[type=file][name=Filedata] (staging any iCloud Drive path into /tmp first and waiting for upload completion), then force an autosave with a space + Backspace in the editor and wait 6s. Never sends.",
       "path": "tools/mail-google-com.mjs",
       "callable": "replyInThread",
       "args": {

@@ -2,7 +2,7 @@
 
 Notes only, no tools: the flow is a long Angular wizard, and each step needs a trusted click, so a recipe list beats a brittle tool. Hosts: `www.flyscoot.com` (home), `booking.flyscoot.com` (search to review), `payments.flyscoot.com` (payment).
 
-STOP RULE: never submit a payment on the user's behalf. Drive up to the payment page (`payments.flyscoot.com/collect`) and hand over. Never type card data.
+STOP RULE: never submit a payment on the user's behalf and never touch anti-bot challenges. Stop immediately if a human-verification modal (`"confirm you're a human"`) or the payment page (`payments.flyscoot.com/collect`) appears, and hand over. Never type card data.
 
 ## Input mechanics (all three travel sites share this)
 
@@ -27,8 +27,9 @@ Dates are `DD%20Mon%20YYYY`. Return order is origin, depart date, destination, r
 
 ## Fare selection
 
-- Each flight card has a `div.text-button` labelled "Select Fare". Click it to open the tiers Basic, Value, Flex.
+- Each flight card has a `div.text-button` labelled "Select Fare". The visible fare opener is `[aria-label="Select Fare 1"]`; click it via a real CDP click (`browser-cdp click-el`) to open the tiers Basic, Value, Flex.
 - Each tier has a BUTTON with text "Select". Basic is index 0 of those buttons.
+- On the flight select page, `document.documentElement.scrollTop` caps at `44`, so clicking the Basic `"Select"` button works cleanly via DOM `.click()` even when it sits below the viewport fold.
 - The header total updates once a fare registers. Read it to confirm the click took before moving on.
 
 ## Passenger page (`/book/passenger`)

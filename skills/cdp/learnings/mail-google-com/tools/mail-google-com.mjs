@@ -132,7 +132,129 @@ export async function prepareDraftAs(ctx, { authuser = 0, to, subject, body, ali
   return { targetId, to, subject: subjectValue || subject, from: fromValues, signature };
 }
 
-export async function sendPreparedDraft(ctx, { targetId, confirm } = {}) {
+const COMPOSE_EDITOR = 'div[aria-label="Message Body"][contenteditable=true]';
+
+const VISIBLE_COMPOSE_EDITOR_JS = `(() => {
+  const shown = (el) => {
+    if (!el) return false;
+    if (typeof el.getBoundingClientRect === 'function') {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    }
+    return !el.hidden && ((el.style && el.style.display) || '').toLowerCase() !== 'none';
+  };
+  const editors = [...document.querySelectorAll(${JSON.stringify(COMPOSE_EDITOR)})].filter(shown);
+  return editors[editors.length - 1] || null;
+})()`;
+
+// Visible "Message sent" toast in Gmail's live alert/status banner (never inside thread
+// message bodies or a contenteditable compose editor, so quoted text cannot false-positive).
+const SENT_TOAST_JS = `(() => {
+  const shown = (el) => {
+    if (!el) return false;
+    if (typeof el.getBoundingClientRect === 'function') {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+    }
+    for (let cur = el; cur; cur = cur.parentElement) {
+      if (cur.hidden) return false;
+      let display = ((cur.style && cur.style.display) || '').replace(/\\s+/g, '').toLowerCase();
+      let visibility = ((cur.style && cur.style.visibility) || '').replace(/\\s+/g, '').toLowerCase();
+      if (typeof getComputedStyle === 'function') {
+        try {
+          const cs = getComputedStyle(cur);
+          if (cs.display) display = cs.display;
+          if (cs.visibility) visibility = cs.visibility;
+        } catch (_) {}
+      }
+      if (display === 'none' || visibility === 'hidden') return false;
+    }
+    return true;
+  };
+  return [...document.querySelectorAll('[role=alert], [role=status], [aria-live], span.bAq')].some((el) => {
+    if (!shown(el)) return false;
+    if (el.closest && el.closest('div.a3s, [contenteditable=true]')) return false;
+    return /\\bmessage sent\\b/i.test((el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim());
+  });
+})()`;
+
+const FOCUS_COMPOSE_EDITOR_JS = `(() => {
+  const ed = ${VISIBLE_COMPOSE_EDITOR_JS};
+  if (!ed) return false;
+  ed.focus();
+  return true;
+})()`;
+
+const FALLBACK_SENT_STATE_JS = `JSON.stringify((() => {
+  const toast = ${SENT_TOAST_JS};
+  const editorOpen = !!${VISIBLE_COMPOSE_EDITOR_JS};
+  return { toast, editorOpen };
+})())`;
+
+function inlineReplyEligibleJs(forceInThread) {
+  return `(() => {
+    const shown = (el) => {
+      if (!el) return false;
+      if (typeof el.getBoundingClientRect === 'function') {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      }
+      return !el.hidden && ((el.style && el.style.display) || '').toLowerCase() !== 'none';
+    };
+    const ed = ${VISIBLE_COMPOSE_EDITOR_JS};
+    if (!ed) return false;
+    if (${forceInThread ? "true" : "false"}) return true;
+    const inThreadView = !!(
+      document.querySelector('div.a3s') ||
+      document.querySelector('[data-legacy-message-id], [data-message-id]') ||
+      document.querySelector('span.ams.bkH, span.ams.bkG')
+    );
+    if (!inThreadView) return false;
+    if (ed.closest && ed.closest('[role=dialog]')) return false;
+    let box = ed.parentElement || ed;
+    for (let a = ed; a.parentElement; a = a.parentElement) {
+      if ((a.parentElement.matches && a.parentElement.matches('form')) || a.parentElement.querySelector('[name=to],[name=cc],[name=subjectbox],[name=from]')) {
+        box = a.parentElement;
+        break;
+      }
+    }
+    const subjectBox = box.querySelector('input[name=subjectbox]');
+    const sbType = subjectBox ? (subjectBox.type || (subjectBox.getAttribute && subjectBox.getAttribute('type')) || '').toLowerCase() : '';
+    if (subjectBox && sbType !== 'hidden' && shown(subjectBox)) return false;
+    return true;
+  })()`;
+}
+
+async function sendWithCmdEnterFallback(tab, { forceInThread = false } = {}) {
+  if (!(await evaluate(tab, inlineReplyEligibleJs(forceInThread)))) return null;
+  await tab.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  const focused = await evaluate(tab, FOCUS_COMPOSE_EDITOR_JS);
+  if (!focused) return null;
+
+  const cmdEnter = {
+    key: "Enter",
+    code: "Enter",
+    windowsVirtualKeyCode: 13,
+    nativeVirtualKeyCode: 13,
+    modifiers: 4,
+  };
+  await tab.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...cmdEnter });
+  await tab.send("Input.dispatchKeyEvent", { type: "keyUp", ...cmdEnter });
+
+  const deadline = Date.now() + 10000 * _timing.scale;
+  let toastSeen = false;
+  let composeClosed = false;
+  do {
+    await wait(300);
+    const state = JSON.parse((await evaluate(tab, FALLBACK_SENT_STATE_JS)) || "{}") || {};
+    if (state.toast) toastSeen = true;
+    composeClosed = state.editorOpen === false;
+    if (toastSeen && composeClosed) return { sent: true, method: "cmd-enter", toastVerified: true };
+  } while (Date.now() < deadline);
+  return { stop: "compose-still-open-after-send", fallback: "cmd-enter", toastSeen, composeClosed };
+}
+
+export async function sendPreparedDraft(ctx, { targetId, confirm, inThread } = {}) {
   if (!targetId) throw new Error("sendPreparedDraft: targetId is required");
   if (confirm !== true) return { stop: "confirm-required", hint: "read back prepareDraftAs's {to, subject, from} with the human before sending" };
   const tab = await attachTab(ctx, targetId);
@@ -144,7 +266,12 @@ export async function sendPreparedDraft(ctx, { targetId, confirm } = {}) {
   await clickRect(tab, sendRect);
   await wait(3000);
   const stillOpen = await evaluate(tab, "!!document.querySelector('input[name=from]')");
-  return stillOpen ? { stop: "compose-still-open-after-send" } : { sent: true };
+  if (!stillOpen) return { sent: true };
+  if (inThread !== false) {
+    const fallback = await sendWithCmdEnterFallback(tab, { forceInThread: inThread === true });
+    if (fallback) return fallback;
+  }
+  return { stop: "compose-still-open-after-send" };
 }
 
 export async function verifySent(ctx, { authuser = 0, recipient, days = 1 } = {}) {
@@ -275,7 +402,14 @@ const ACCOUNT_EMAIL_JS = `(() => {
   return pick(document.title);
 })()`;
 
-export const _testPageJs = { LIST_ROWS_JS, ACCOUNT_EMAIL_JS };
+export const _testPageJs = {
+  LIST_ROWS_JS,
+  ACCOUNT_EMAIL_JS,
+  SENT_TOAST_JS,
+  FOCUS_COMPOSE_EDITOR_JS,
+  FALLBACK_SENT_STATE_JS,
+  inlineReplyEligibleJs,
+};
 
 export async function accountEmail(ctx, { authuser = 0 } = {}) {
   const url = `https://mail.google.com/mail/u/${authuser}/#inbox`;
@@ -773,7 +907,6 @@ export async function saveDraftNow(ctx, { targetId } = {}) {
 // Cmd+Shift+C opens and focuses Cc. Trusted Types blocks innerHTML, so the body is built from DOM
 // nodes and bolded with a Range + execCommand. The signature strip skips anything inside
 // .gmail_quote, otherwise a forward would lose the ORIGINAL sender's signature too.
-const COMPOSE_EDITOR = 'div[aria-label="Message Body"][contenteditable=true]';
 const SIGNATURE_NODES = ".gmail_signature, [data-smartmail=gmail_signature], .gmail_signature_prefix";
 
 // Last visible editor wins: a thread can hold a stale hidden editor and the fresh compose is last.

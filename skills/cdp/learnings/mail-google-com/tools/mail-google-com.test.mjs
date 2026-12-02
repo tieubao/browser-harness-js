@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
-import { _testPageJs, _timing, accountEmail, exportThread, listInbox, openDraft } from "./mail-google-com.mjs";
+import { _testPageJs, _timing, accountEmail, exportThread, listInbox, openDraft, sendPreparedDraft } from "./mail-google-com.mjs";
 
 _timing.scale = 0.001;
 
@@ -120,23 +120,41 @@ test("openDraft stops on a missing row or a compose that never appears, closing 
 
 function matchesSimple(el, selector) {
   if (!el || !selector) return false;
-  if (selector.startsWith("[") && selector.endsWith("]")) {
-    const name = selector.slice(1, -1).split("=")[0].replace(/['"]/g, "");
-    return el.getAttribute(name) !== null && el.getAttribute(name) !== undefined;
+  let rest = selector.trim();
+  if (!rest) return false;
+  let matched = false;
+  const tagMatch = rest.match(/^([a-zA-Z][a-zA-Z0-9]*)/);
+  if (tagMatch) {
+    if (el.tagName !== tagMatch[1].toUpperCase()) return false;
+    rest = rest.slice(tagMatch[0].length);
+    matched = true;
   }
-  const m = selector.match(/^([a-zA-Z][a-zA-Z0-9]*)?(?:\.([a-zA-Z0-9_-]+))?(?:\[([a-zA-Z0-9_-]+)\])?$/);
-  if (!m) return false;
-  const [, tag, cls, attr] = m;
-  if (tag && el.tagName !== tag.toUpperCase()) return false;
-  if (cls && !el.classList.contains(cls)) return false;
-  if (attr && (el.getAttribute(attr) === null || el.getAttribute(attr) === undefined)) return false;
-  return Boolean(tag || cls || attr);
+  while (rest.length) {
+    if (rest.startsWith(".")) {
+      const m = rest.match(/^\.([a-zA-Z0-9_-]+)/);
+      if (!m || !el.classList.contains(m[1])) return false;
+      rest = rest.slice(m[0].length);
+      matched = true;
+    } else if (rest.startsWith("[")) {
+      const m = rest.match(/^\[([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/);
+      if (!m) return false;
+      const actual = el.getAttribute(m[1]);
+      if (actual === null || actual === undefined) return false;
+      const expected = m[2] ?? m[3] ?? m[4];
+      if (expected !== undefined && String(actual) !== expected) return false;
+      rest = rest.slice(m[0].length);
+      matched = true;
+    } else {
+      return false;
+    }
+  }
+  return matched;
 }
 
 function matchesSelector(el, selector) {
   return selector.split(",").some((group) => {
-    const parts = group.trim().split(/\s+/).filter(Boolean);
-    if (!matchesSimple(el, parts.at(-1))) return false;
+    const parts = group.trim().match(/(?:[^\s"\[\]]+|"[^"]*"|'[^']*'|\[[^\]]*\])+/g) || [];
+    if (!parts.length || !matchesSimple(el, parts.at(-1))) return false;
     let anc = el.parentElement;
     for (let i = parts.length - 2; i >= 0; i--) {
       while (anc && !matchesSimple(anc, parts[i])) anc = anc.parentElement;
@@ -147,17 +165,21 @@ function matchesSelector(el, selector) {
   });
 }
 
-function domEl({ tag = "div", text = "", attrs = {}, classes = [], children = [], style = {}, hidden = false, id = "" } = {}) {
+function domEl({ tag = "div", text = "", attrs = {}, classes = [], children = [], style = {}, hidden = false, id = "", rect = { x: 0, y: 0, width: 100, height: 20 } } = {}) {
   const el = {
     tagName: tag.toUpperCase(),
     textContent: text,
+    innerText: text,
     style,
     hidden,
     id,
+    focused: false,
     className: classes.join(" "),
     parentElement: null,
     children: [],
     classList: { contains: (name) => classes.includes(name) },
+    getBoundingClientRect: () => rect,
+    focus() { el.focused = true; },
     getAttribute(name) {
       if (name === "id") return id || null;
       if (name === "class") return classes.join(" ");
@@ -169,6 +191,12 @@ function domEl({ tag = "div", text = "", attrs = {}, classes = [], children = []
   el.querySelectorAll = (selector) => descendants(el).filter((node) => matchesSelector(node, selector));
   el.querySelector = (selector) => el.querySelectorAll(selector)[0] || null;
   el.matches = (selector) => matchesSelector(el, selector);
+  el.closest = (selector) => {
+    for (let cur = el; cur; cur = cur.parentElement) {
+      if (matchesSelector(cur, selector)) return cur;
+    }
+    return null;
+  };
   return el;
 }
 
@@ -261,4 +289,249 @@ test("accountEmail runs in a background tab and closes it", async () => {
   assert.deepEqual(await accountEmail(ctx, { authuser: 1 }), { email: "han@example.com" });
   assert.equal(ctx.log.find(([m]) => m === "Target.createTarget")[1].background, true);
   assert.equal(methods(ctx).at(-1), "Target.closeTarget");
+});
+
+const SEND_RECT = { x: 20, y: 40, width: 80, height: 30 };
+
+function sendAnswers({
+  sendRect = SEND_RECT,
+  stillOpen = false,
+  eligible = true,
+  focused = true,
+  fallbackStates = [{ toast: true, editorOpen: false }],
+} = {}) {
+  let pollIndex = 0;
+  return (expr) => {
+    if (expr.includes("innerText || '').trim() === 'Send'")) return JSON.stringify(sendRect);
+    if (expr === "!!document.querySelector('input[name=from]')") return stillOpen;
+    if (expr.includes("inThreadView")) return eligible;
+    if (expr.includes("ed.focus()")) return focused;
+    if (expr.includes("const editorOpen")) {
+      const state = fallbackStates[Math.min(pollIndex, fallbackStates.length - 1)];
+      pollIndex++;
+      return JSON.stringify(state);
+    }
+    return undefined;
+  };
+}
+
+test("sendPreparedDraft happy path sends via Send click without firing Cmd+Enter fallback", async () => {
+  const ctx = fakeCtx(sendAnswers({ stillOpen: false }));
+  const out = await sendPreparedDraft(ctx, { targetId: "T1", confirm: true });
+  assert.deepEqual(out, { sent: true });
+  const m = methods(ctx);
+  assert.ok(m.includes("Input.dispatchMouseEvent"));
+  assert.ok(!m.includes("Input.dispatchKeyEvent"), "happy path must not dispatch Cmd+Enter");
+  assert.ok(!m.includes("Emulation.setFocusEmulationEnabled"), "happy path must not touch focus emulation");
+});
+
+test("sendPreparedDraft in-thread fallback focuses editor, sends Cmd+Enter, and verifies Message sent toast", async () => {
+  const ctx = fakeCtx(sendAnswers({
+    stillOpen: true,
+    eligible: true,
+    focused: true,
+    fallbackStates: [
+      { toast: false, editorOpen: true },
+      { toast: true, editorOpen: false },
+    ],
+  }));
+  const out = await sendPreparedDraft(ctx, { targetId: "T1", confirm: true });
+  assert.deepEqual(out, { sent: true, method: "cmd-enter", toastVerified: true });
+
+  const focusEvalIdx = ctx.log.findIndex(([m, p]) => m === "Runtime.evaluate" && p.expression.includes("ed.focus()"));
+  const focusEmuIdx = ctx.log.findIndex(([m, p]) => m === "Emulation.setFocusEmulationEnabled" && p.enabled === true);
+  const keyEvents = ctx.log
+    .map(([m, p], idx) => ({ m, p, idx }))
+    .filter(({ m }) => m === "Input.dispatchKeyEvent");
+
+  assert.ok(focusEmuIdx >= 0, "focus emulation enabled before fallback focus");
+  assert.ok(focusEvalIdx > focusEmuIdx, "editor focus runs after focus emulation");
+  assert.equal(keyEvents.length, 2, "dispatches rawKeyDown and keyUp");
+  assert.ok(focusEvalIdx < keyEvents[0].idx, "editor is focused before Cmd+Enter key events");
+  assert.deepEqual(keyEvents[0].p, {
+    type: "rawKeyDown",
+    key: "Enter",
+    code: "Enter",
+    windowsVirtualKeyCode: 13,
+    nativeVirtualKeyCode: 13,
+    modifiers: 4,
+  });
+  assert.deepEqual(keyEvents[1].p, {
+    type: "keyUp",
+    key: "Enter",
+    code: "Enter",
+    windowsVirtualKeyCode: 13,
+    nativeVirtualKeyCode: 13,
+    modifiers: 4,
+  });
+});
+
+test("sendPreparedDraft negative controls fail when Message sent toast is missing or compose stays open", async () => {
+  const swallowed = fakeCtx(sendAnswers({
+    stillOpen: true,
+    eligible: true,
+    focused: true,
+    fallbackStates: [{ toast: false, editorOpen: true }],
+  }));
+  const outSwallowed = await sendPreparedDraft(swallowed, { targetId: "T1", confirm: true });
+  assert.deepEqual(outSwallowed, {
+    stop: "compose-still-open-after-send",
+    fallback: "cmd-enter",
+    toastSeen: false,
+    composeClosed: false,
+  });
+  assert.equal(methods(swallowed).filter((m) => m === "Input.dispatchKeyEvent").length, 2);
+
+  const noToastClosed = fakeCtx(sendAnswers({
+    stillOpen: true,
+    eligible: true,
+    focused: true,
+    fallbackStates: [{ toast: false, editorOpen: false }],
+  }));
+  const outNoToast = await sendPreparedDraft(noToastClosed, { targetId: "T1", confirm: true });
+  assert.deepEqual(outNoToast, {
+    stop: "compose-still-open-after-send",
+    fallback: "cmd-enter",
+    toastSeen: false,
+    composeClosed: true,
+  });
+
+  const staleToastStillOpen = fakeCtx(sendAnswers({
+    stillOpen: true,
+    eligible: true,
+    focused: true,
+    fallbackStates: [{ toast: true, editorOpen: true }],
+  }));
+  const outStillOpen = await sendPreparedDraft(staleToastStillOpen, { targetId: "T1", confirm: true });
+  assert.deepEqual(outStillOpen, {
+    stop: "compose-still-open-after-send",
+    fallback: "cmd-enter",
+    toastSeen: true,
+    composeClosed: false,
+  });
+});
+
+test("sendPreparedDraft scope control never fires Cmd+Enter outside eligible in-thread compose-still-open state", async () => {
+  const standalone = fakeCtx(sendAnswers({ stillOpen: true, eligible: false }));
+  assert.deepEqual(await sendPreparedDraft(standalone, { targetId: "T1", confirm: true }), { stop: "compose-still-open-after-send" });
+  assert.ok(!methods(standalone).includes("Input.dispatchKeyEvent"));
+  assert.ok(!methods(standalone).includes("Emulation.setFocusEmulationEnabled"));
+
+  const optedOut = fakeCtx(sendAnswers({ stillOpen: true, eligible: true }));
+  assert.deepEqual(await sendPreparedDraft(optedOut, { targetId: "T1", confirm: true, inThread: false }), { stop: "compose-still-open-after-send" });
+  assert.ok(!methods(optedOut).includes("Input.dispatchKeyEvent"));
+
+  const forcedNoEditor = fakeCtx(sendAnswers({ stillOpen: true, eligible: false }));
+  assert.deepEqual(await sendPreparedDraft(forcedNoEditor, { targetId: "T1", confirm: true, inThread: true }), { stop: "compose-still-open-after-send" });
+  assert.ok(!methods(forcedNoEditor).includes("Input.dispatchKeyEvent"));
+
+  const forcedWithEditor = fakeCtx(sendAnswers({ stillOpen: true, eligible: true, focused: true, fallbackStates: [{ toast: true, editorOpen: false }] }));
+  assert.deepEqual(await sendPreparedDraft(forcedWithEditor, { targetId: "T1", confirm: true, inThread: true }), {
+    sent: true,
+    method: "cmd-enter",
+    toastVerified: true,
+  });
+  const eligibleExpr = forcedWithEditor.log.find(([m, p]) => m === "Runtime.evaluate" && p.expression.includes("inThreadView"))[1].expression;
+  assert.ok(eligibleExpr.includes("if (true) return true;"), "inThread:true passes forceInThread=true");
+
+  const noSend = fakeCtx(sendAnswers({ sendRect: null }));
+  assert.deepEqual(await sendPreparedDraft(noSend, { targetId: "T1", confirm: true }), { stop: "no-send-button" });
+  assert.ok(!methods(noSend).includes("Input.dispatchKeyEvent"));
+
+  const unconfirmed = fakeCtx(sendAnswers({ stillOpen: true }));
+  assert.equal((await sendPreparedDraft(unconfirmed, { targetId: "T1", confirm: false })).stop, "confirm-required");
+  assert.ok(!methods(unconfirmed).includes("Input.dispatchMouseEvent"));
+  assert.ok(!methods(unconfirmed).includes("Input.dispatchKeyEvent"));
+});
+
+test("in-page SENT_TOAST_JS, inlineReplyEligibleJs, and FOCUS_COMPOSE_EDITOR_JS match Gmail DOM shapes", () => {
+  const alertToast = domEl({ tag: "div", attrs: { role: "alert" }, children: [domEl({ tag: "span", classes: ["bAq"], text: "Message sent" })] });
+  assert.equal(vm.runInNewContext(_testPageJs.SENT_TOAST_JS, { document: domEl({ tag: "body", children: [alertToast] }) }), true);
+
+  const sendingToast = domEl({ tag: "div", attrs: { role: "alert" }, children: [domEl({ tag: "span", classes: ["bAq"], text: "Sending..." })] });
+  assert.equal(vm.runInNewContext(_testPageJs.SENT_TOAST_JS, { document: domEl({ tag: "body", children: [sendingToast] }) }), false);
+
+  const hiddenToast = domEl({ tag: "div", attrs: { role: "alert" }, style: { display: "none" }, text: "Message sent" });
+  assert.equal(vm.runInNewContext(_testPageJs.SENT_TOAST_JS, { document: domEl({ tag: "body", children: [hiddenToast] }) }), false);
+
+  const zeroToast = domEl({ tag: "span", classes: ["bAq"], text: "Message sent", rect: { x: 0, y: 0, width: 0, height: 0 } });
+  assert.equal(vm.runInNewContext(_testPageJs.SENT_TOAST_JS, { document: domEl({ tag: "body", children: [zeroToast] }) }), false);
+
+  const quotedFalsePositive = domEl({
+    tag: "body",
+    children: [
+      domEl({ tag: "div", classes: ["a3s"], children: [domEl({ tag: "div", attrs: { role: "alert" }, text: "Message sent" })] }),
+      domEl({ tag: "div", attrs: { contenteditable: "true" }, children: [domEl({ tag: "span", classes: ["bAq"], text: "Message sent" })] }),
+    ],
+  });
+  assert.equal(vm.runInNewContext(_testPageJs.SENT_TOAST_JS, { document: quotedFalsePositive }), false);
+
+  const hiddenEditor = domEl({ tag: "div", attrs: { "aria-label": "Message Body", contenteditable: "true" }, rect: { x: 0, y: 0, width: 0, height: 0 } });
+  const inlineEditor = domEl({ tag: "div", attrs: { "aria-label": "Message Body", contenteditable: "true" } });
+  const inlineReplyDoc = domEl({
+    tag: "body",
+    children: [
+      domEl({ tag: "div", classes: ["a3s"], text: "Original message" }),
+      domEl({
+        tag: "form",
+        children: [
+          domEl({ tag: "input", attrs: { name: "from", type: "hidden" } }),
+          hiddenEditor,
+          inlineEditor,
+        ],
+      }),
+    ],
+  });
+  assert.equal(vm.runInNewContext(_testPageJs.inlineReplyEligibleJs(false), { document: inlineReplyDoc }), true);
+  assert.equal(vm.runInNewContext(_testPageJs.FOCUS_COMPOSE_EDITOR_JS, { document: inlineReplyDoc }), true);
+  assert.equal(hiddenEditor.focused, false);
+  assert.equal(inlineEditor.focused, true);
+
+  const standaloneComposeDoc = domEl({
+    tag: "body",
+    children: [
+      domEl({
+        tag: "form",
+        children: [
+          domEl({ tag: "input", attrs: { name: "subjectbox", type: "text" } }),
+          domEl({ tag: "div", attrs: { "aria-label": "Message Body", contenteditable: "true" } }),
+        ],
+      }),
+    ],
+  });
+  assert.equal(vm.runInNewContext(_testPageJs.inlineReplyEligibleJs(false), { document: standaloneComposeDoc }), false);
+  assert.equal(vm.runInNewContext(_testPageJs.inlineReplyEligibleJs(true), { document: standaloneComposeDoc }), true);
+
+  const modalOnThreadDoc = domEl({
+    tag: "body",
+    children: [
+      domEl({ tag: "div", classes: ["a3s"], text: "Thread message" }),
+      domEl({
+        tag: "div",
+        attrs: { role: "dialog" },
+        children: [
+          domEl({ tag: "input", attrs: { name: "subjectbox", type: "text" } }),
+          domEl({ tag: "div", attrs: { "aria-label": "Message Body", contenteditable: "true" } }),
+        ],
+      }),
+    ],
+  });
+  assert.equal(vm.runInNewContext(_testPageJs.inlineReplyEligibleJs(false), { document: modalOnThreadDoc }), false);
+
+  const closedEditorDoc = domEl({
+    tag: "body",
+    children: [domEl({ tag: "div", classes: ["a3s"], text: "Thread message" })],
+  });
+  assert.equal(vm.runInNewContext(_testPageJs.inlineReplyEligibleJs(true), { document: closedEditorDoc }), false);
+  assert.equal(vm.runInNewContext(_testPageJs.FOCUS_COMPOSE_EDITOR_JS, { document: closedEditorDoc }), false);
+
+  const sentStateDoc = domEl({
+    tag: "body",
+    children: [
+      domEl({ tag: "div", classes: ["a3s"], text: "Thread message" }),
+      domEl({ tag: "div", attrs: { role: "alert" }, children: [domEl({ tag: "span", classes: ["bAq"], text: "Message sent" })] }),
+    ],
+  });
+  assert.deepEqual(JSON.parse(vm.runInNewContext(_testPageJs.FALLBACK_SENT_STATE_JS, { document: sentStateDoc })), { toast: true, editorOpen: false });
+  assert.deepEqual(JSON.parse(vm.runInNewContext(_testPageJs.FALLBACK_SENT_STATE_JS, { document: inlineReplyDoc })), { toast: false, editorOpen: true });
 });

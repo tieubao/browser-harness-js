@@ -6,9 +6,66 @@
 // Verified live 2026-09-27. Sending is outward and irreversible, so prepareDraftAs stops short
 // of Send and hands back a readback; sendPreparedDraft refuses without confirm:true.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 export const _timing = { scale: 1 }; // tests shrink the waits
 const wait = (ms) => new Promise((r) => setTimeout(r, ms * _timing.scale));
+
+// Paths under ~/Library/Mobile Documents/ (iCloud Drive) stall Gmail's uploader at 0% when
+// passed straight to DOM.setFileInputFiles ("Send: uploading attachments...", Send stays
+// aria-disabled="true"). Detect them (including symlinks) and stage copies in /tmp first.
+function isIcloudDrivePath(filePath, { homeDir = os.homedir() } = {}) {
+  if (!filePath || typeof filePath !== "string") return false;
+  const expanded = filePath.startsWith("~/") ? path.join(homeDir, filePath.slice(2)) : filePath;
+  const candidates = [path.resolve(expanded)];
+  try {
+    const real = fs.realpathSync(expanded);
+    if (real && !candidates.includes(real)) candidates.push(real);
+  } catch {
+    // Keep lexical resolution when a test mocks non-existent paths.
+  }
+  const homeIcloud = path.resolve(homeDir, "Library", "Mobile Documents");
+  return candidates.some((candidate) => {
+    const rel = path.relative(homeIcloud, candidate);
+    if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) return true;
+    return /(?:^|\/)Library\/Mobile Documents(?:\/|$)/.test(candidate);
+  });
+}
+
+function stageAttachmentFiles(files, { homeDir = os.homedir(), tmpRoot } = {}) {
+  const root = tmpRoot || (fs.existsSync("/tmp") ? "/tmp" : os.tmpdir());
+  let stageDir = null;
+  let stagedCount = 0;
+  const out = [];
+  for (let i = 0; i < files.length; i++) {
+    const raw = files[i];
+    if (!isIcloudDrivePath(raw, { homeDir })) {
+      out.push(raw);
+      continue;
+    }
+    const src = raw.startsWith("~/") ? path.join(homeDir, raw.slice(2)) : raw;
+    if (!stageDir) stageDir = fs.mkdtempSync(path.join(root, "bh-gmail-attach-"));
+    const base = path.basename(src);
+    let dest = path.join(stageDir, base);
+    if (fs.existsSync(dest)) {
+      const sub = path.join(stageDir, String(i));
+      fs.mkdirSync(sub, { recursive: true });
+      dest = path.join(sub, base);
+    }
+    fs.copyFileSync(src, dest);
+    stagedCount++;
+    out.push(dest);
+  }
+  const cleanup = () => {
+    if (!stageDir) return;
+    try {
+      fs.rmSync(stageDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort staging cleanup.
+    }
+  };
+  return { files: out, stageDir, staged: stagedCount > 0, cleanup };
+}
 
 // The REPL server is one process shared by every Claude session, and its active-session pointer
 // is global, so two sessions driving Gmail steal each other's tab. Attach with ctx.attachPage
@@ -254,14 +311,190 @@ async function sendWithCmdEnterFallback(tab, { forceInThread = false } = {}) {
   return { stop: "compose-still-open-after-send", fallback: "cmd-enter", toastSeen, composeClosed };
 }
 
+// Upload-readiness check: wait until no visible progressbars remain, every attachment chip has
+// rendered a loaded link, every expected filename (when provided) appears in a loaded link, and
+// the Send button is not disabled ("Send: uploading attachments...").
+function attachmentUploadStateJs(expectedNames = []) {
+  return `JSON.stringify((() => {
+    const shown = (el) => {
+      if (!el) return false;
+      if (typeof el.getBoundingClientRect === 'function') {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+      }
+      for (let cur = el; cur; cur = cur.parentElement) {
+        if (cur.hidden) return false;
+        let display = ((cur.style && cur.style.display) || '').replace(/\\s+/g, '').toLowerCase();
+        let visibility = ((cur.style && cur.style.visibility) || '').replace(/\\s+/g, '').toLowerCase();
+        if (typeof getComputedStyle === 'function') {
+          try {
+            const cs = getComputedStyle(cur);
+            if (cs.display) display = cs.display;
+            if (cs.visibility) visibility = cs.visibility;
+          } catch (_) {}
+        }
+        if (display === 'none' || visibility === 'hidden') return false;
+      }
+      return true;
+    };
+    const contains = (parent, node) => {
+      if (parent && typeof parent.contains === 'function') return parent.contains(node);
+      for (let cur = node; cur; cur = cur.parentElement) {
+        if (cur === parent) return true;
+      }
+      return false;
+    };
+    const inMessageOrEditor = (el) => !!(el.closest && el.closest('div.a3s, [contenteditable=true]'));
+    const progressbars = [...document.querySelectorAll('[role=progressbar]')].filter((el) => shown(el) && !inMessageOrEditor(el));
+    const sendBtns = [...document.querySelectorAll('[role=button]')].filter((b) => (b.innerText || b.textContent || '').trim() === 'Send');
+    const sendBtn = sendBtns.find(shown) || sendBtns[0] || null;
+    const sendAriaDisabled = sendBtn ? String(sendBtn.getAttribute('aria-disabled') || '').toLowerCase() === 'true' : false;
+    const sendLabel = sendBtn ? ((sendBtn.getAttribute('aria-label') || '') + ' ' + (sendBtn.getAttribute('data-tooltip') || '')) : '';
+    const sendUploading = /uploading\\s+attachment/i.test(sendLabel);
+    const sendDisabled = sendAriaDisabled || sendUploading;
+
+    const isLoadedLink = (el) => {
+      if (!shown(el) || inMessageOrEditor(el)) return false;
+      if (el.getAttribute('download_url')) return true;
+      if (el.tagName !== 'A') return false;
+      const href = (el.getAttribute('href') || '').trim();
+      return !!href && href !== '#' && !/^javascript:/i.test(href);
+    };
+    const loadedLinks = [...document.querySelectorAll('a, [download_url]')].filter(isLoadedLink);
+
+    const removeControls = [...document.querySelectorAll('[aria-label],[data-tooltip]')].filter((el) => {
+      if (!shown(el) || inMessageOrEditor(el)) return false;
+      const label = (el.getAttribute('aria-label') || el.getAttribute('data-tooltip') || '').trim();
+      return /^remove\\s+attachment\\b/i.test(label) || (!label.includes('@') && /^remove\\s+.+\\.[a-z0-9]{2,5}$/i.test(label));
+    });
+    let pendingChips = 0;
+    for (const ctl of removeControls) {
+      let chip = ctl.parentElement;
+      let hasLink = false;
+      for (let depth = 0; depth < 4 && chip; depth++, chip = chip.parentElement) {
+        if (removeControls.filter((c) => contains(chip, c)).length > 1) break;
+        if ([...chip.querySelectorAll('a, [download_url]')].some(isLoadedLink)) {
+          hasLink = true;
+          break;
+        }
+      }
+      if (!hasLink) pendingChips++;
+    }
+
+    const expected = ${JSON.stringify(expectedNames)};
+    const missingExpected = expected.filter((name) => !loadedLinks.some((el) => {
+      const du = el.getAttribute('download_url') || '';
+      let decodedDu = du;
+      try { decodedDu = decodeURIComponent(du); } catch (_) {}
+      const txt = (el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + decodedDu;
+      return txt.includes(name);
+    }));
+
+    const ready = progressbars.length === 0 && !sendDisabled && pendingChips === 0 && missingExpected.length === 0;
+    return {
+      ready,
+      hasSendButton: !!sendBtn,
+      sendDisabled,
+      visibleProgressbars: progressbars.length,
+      totalChips: removeControls.length,
+      pendingChips,
+      loadedLinksCount: loadedLinks.length,
+      missingExpected,
+    };
+  })())`;
+}
+
+// Scroll the Send button into view before reading its bounding rect: on 767-852px viewports
+// with multiple attachments, Send can sit below the fold (e.g. y=821) and miss CDP clicks.
+const FIND_SEND_BUTTON_JS = `JSON.stringify((() => {
+  const shown = (el) => {
+    if (!el) return false;
+    if (typeof el.getBoundingClientRect === 'function') {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    }
+    return !el.hidden;
+  };
+  const hits = [...document.querySelectorAll('[role=button]')].filter((b) => (b.innerText || '').trim() === 'Send');
+  const btn = hits.find(shown) || hits[0] || null;
+  if (!btn) return null;
+  if (typeof btn.scrollIntoView === 'function') btn.scrollIntoView({ block: 'center', behavior: 'instant' });
+  const r = btn.getBoundingClientRect();
+  return { x: r.x, y: r.y, width: r.width, height: r.height };
+})())`;
+
+async function waitForAttachmentsUploaded(tab, { expectedNames = [], timeoutMs = 30000, intervalMs = 500, stopIfNoSendButton = false } = {}) {
+  const expr = attachmentUploadStateJs(expectedNames);
+  const deadline = Date.now() + timeoutMs * _timing.scale;
+  let last = null;
+  do {
+    const raw = await evaluate(tab, expr);
+    last = raw ? JSON.parse(raw) : null;
+    if (stopIfNoSendButton && last && last.hasSendButton === false) {
+      return { ready: false, stop: "no-send-button" };
+    }
+    if (last && last.ready) return { ready: true, state: last };
+    if (Date.now() >= deadline) break;
+    await wait(intervalMs);
+  } while (Date.now() < deadline);
+  return {
+    ready: false,
+    stop: "attachments-still-uploading",
+    visibleProgressbars: last ? last.visibleProgressbars : 0,
+    pendingChips: last ? last.pendingChips : 0,
+    sendDisabled: Boolean(last && last.sendDisabled),
+    missingExpected: last && Array.isArray(last.missingExpected) ? last.missingExpected : expectedNames,
+  };
+}
+
+async function attachFilesToInput(tab, files, { selectLast = false, timeoutMs = 30000 } = {}) {
+  const staged = stageAttachmentFiles(files);
+  let nodeId = 0;
+  try {
+    await tab.send("DOM.enable");
+    const { root } = await tab.send("DOM.getDocument", { depth: -1, pierce: true });
+    if (selectLast) {
+      const { nodeIds } = await tab.send("DOM.querySelectorAll", { nodeId: root.nodeId, selector: "input[type=file][name=Filedata]" });
+      nodeId = nodeIds && nodeIds.length ? nodeIds[nodeIds.length - 1] : 0;
+    } else {
+      const res = await tab.send("DOM.querySelector", { nodeId: root.nodeId, selector: "input[type=file][name=Filedata]" });
+      nodeId = res ? res.nodeId : 0;
+    }
+    if (!nodeId) {
+      staged.cleanup();
+      return { ok: false, stop: "no-file-input" };
+    }
+    await tab.send("DOM.setFileInputFiles", { nodeId, files: staged.files });
+  } catch (err) {
+    staged.cleanup();
+    throw err;
+  }
+  await wait(800);
+  const expectedNames = files.map((p) => path.basename(p));
+  const upload = await waitForAttachmentsUploaded(tab, { expectedNames, timeoutMs });
+  if (upload.ready) {
+    staged.cleanup();
+    return { ok: true, upload };
+  }
+  return { ok: false, stop: upload.stop, upload };
+}
+
 export async function sendPreparedDraft(ctx, { targetId, confirm, inThread } = {}) {
   if (!targetId) throw new Error("sendPreparedDraft: targetId is required");
   if (confirm !== true) return { stop: "confirm-required", hint: "read back prepareDraftAs's {to, subject, from} with the human before sending" };
   const tab = await attachTab(ctx, targetId);
-  const sendRect = JSON.parse((await evaluate(tab, `JSON.stringify((() => {
-    const btn = [...document.querySelectorAll('[role=button]')].find((b) => (b.innerText || '').trim() === 'Send');
-    return btn ? btn.getBoundingClientRect() : null;
-  })())`)) || "null");
+  const upload = await waitForAttachmentsUploaded(tab, { timeoutMs: 30000, intervalMs: 500, stopIfNoSendButton: true });
+  if (!upload.ready) {
+    if (upload.stop === "no-send-button") return { stop: "no-send-button" };
+    return {
+      stop: upload.stop,
+      visibleProgressbars: upload.visibleProgressbars,
+      pendingChips: upload.pendingChips,
+      sendDisabled: upload.sendDisabled,
+      missingExpected: upload.missingExpected,
+    };
+  }
+  const sendRect = JSON.parse((await evaluate(tab, FIND_SEND_BUTTON_JS)) || "null");
   if (!sendRect) return { stop: "no-send-button" };
   await clickRect(tab, sendRect);
   await wait(3000);
@@ -408,7 +641,14 @@ export const _testPageJs = {
   SENT_TOAST_JS,
   FOCUS_COMPOSE_EDITOR_JS,
   FALLBACK_SENT_STATE_JS,
+  FIND_SEND_BUTTON_JS,
+  attachmentUploadStateJs,
   inlineReplyEligibleJs,
+};
+
+export const _testHelpers = {
+  isIcloudDrivePath,
+  stageAttachmentFiles,
 };
 
 export async function accountEmail(ctx, { authuser = 0 } = {}) {
@@ -636,12 +876,18 @@ export async function composeDraft(ctx, { authuser = 0, to = "", cc = "", bcc = 
   await wait(7000);
 
   if (attachments.length) {
-    await tab.send("DOM.enable");
-    const { root } = await tab.send("DOM.getDocument", { depth: -1, pierce: true });
-    const { nodeId } = await tab.send("DOM.querySelector", { nodeId: root.nodeId, selector: "input[type=file][name=Filedata]" });
-    if (!nodeId) return { targetId, stop: "no-file-input" };
-    await tab.send("DOM.setFileInputFiles", { nodeId, files: attachments });
-    await wait(8000);
+    const attached = await attachFilesToInput(tab, attachments);
+    if (!attached.ok) {
+      if (attached.stop === "no-file-input") return { targetId, stop: "no-file-input" };
+      return {
+        targetId,
+        stop: attached.stop,
+        visibleProgressbars: attached.upload.visibleProgressbars,
+        pendingChips: attached.upload.pendingChips,
+        sendDisabled: attached.upload.sendDisabled,
+        missingExpected: attached.upload.missingExpected,
+      };
+    }
   }
 
   const readback = JSON.parse((await evaluate(tab, `JSON.stringify((() => {
@@ -860,12 +1106,17 @@ export async function replaceAttachments(ctx, { targetId, files = [], removeMatc
   }
 
   if (files.length) {
-    await tab.send("DOM.enable");
-    const { root } = await tab.send("DOM.getDocument", { depth: -1, pierce: true });
-    const { nodeId } = await tab.send("DOM.querySelector", { nodeId: root.nodeId, selector: "input[type=file][name=Filedata]" });
-    if (!nodeId) return { stop: "no-file-input" };
-    await tab.send("DOM.setFileInputFiles", { nodeId, files });
-    await wait(8000);
+    const attached = await attachFilesToInput(tab, files);
+    if (!attached.ok) {
+      if (attached.stop === "no-file-input") return { stop: "no-file-input" };
+      return {
+        stop: attached.stop,
+        visibleProgressbars: attached.upload.visibleProgressbars,
+        pendingChips: attached.upload.pendingChips,
+        sendDisabled: attached.upload.sendDisabled,
+        missingExpected: attached.upload.missingExpected,
+      };
+    }
   }
 
   const attachments = JSON.parse((await evaluate(tab, `JSON.stringify((() => {
@@ -1034,13 +1285,7 @@ async function writeComposeBody(tab, { lines, bold, stripSignature }) {
 }
 
 async function attachToCompose(tab, files) {
-  await tab.send("DOM.enable");
-  const { root } = await tab.send("DOM.getDocument", { depth: -1, pierce: true });
-  const { nodeIds } = await tab.send("DOM.querySelectorAll", { nodeId: root.nodeId, selector: "input[type=file][name=Filedata]" });
-  if (!nodeIds.length) return false;
-  await tab.send("DOM.setFileInputFiles", { nodeId: nodeIds[nodeIds.length - 1], files });
-  await wait(8000);
-  return true;
+  return attachFilesToInput(tab, files, { selectLast: true });
 }
 
 // Same trick as saveDraftNow, but the keystroke goes into the compose editor (an inline reply
@@ -1123,7 +1368,20 @@ async function composeInThread(ctx, { verb, authuser, query, to, cc, lines, bold
   const written = await writeComposeBody(tab, { lines, bold, stripSignature });
   if (written.stop) return { targetId, stop: written.stop };
 
-  if (attachments.length && !(await attachToCompose(tab, attachments))) return { targetId, stop: "no-file-input" };
+  if (attachments.length) {
+    const attached = await attachToCompose(tab, attachments);
+    if (!attached.ok) {
+      if (attached.stop === "no-file-input") return { targetId, stop: "no-file-input" };
+      return {
+        targetId,
+        stop: attached.stop,
+        visibleProgressbars: attached.upload.visibleProgressbars,
+        pendingChips: attached.upload.pendingChips,
+        sendDisabled: attached.upload.sendDisabled,
+        missingExpected: attached.upload.missingExpected,
+      };
+    }
+  }
   if (!(await autosaveCompose(tab))) return { targetId, stop: "no-editor-for-autosave" };
 
   const names = attachments.map((p) => p.split("/").pop());

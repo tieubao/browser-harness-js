@@ -635,9 +635,18 @@ const ACCOUNT_EMAIL_JS = `(() => {
   return pick(document.title);
 })()`;
 
+// The account button only. ACCOUNT_EMAIL_JS takes the first address in any aria-label, which is too
+// loose to guard a write.
+const SIGNED_IN_EMAIL_JS = `(() => {
+  const el = document.querySelector('a[href*="SignOutOptions"]');
+  const hits = ((el && el.getAttribute('aria-label')) || '').match(/\\([^()\\s@]+@[^()\\s@]+\\)/g) || [];
+  return hits.length ? hits[hits.length - 1].slice(1, -1) : '';
+})()`;
+
 export const _testPageJs = {
   LIST_ROWS_JS,
   ACCOUNT_EMAIL_JS,
+  SIGNED_IN_EMAIL_JS,
   SENT_TOAST_JS,
   FOCUS_COMPOSE_EDITOR_JS,
   FALLBACK_SENT_STATE_JS,
@@ -649,6 +658,8 @@ export const _testPageJs = {
 export const _testHelpers = {
   isIcloudDrivePath,
   stageAttachmentFiles,
+  parseNeverTrash,
+  trashRefusal,
 };
 
 export async function accountEmail(ctx, { authuser = 0 } = {}) {
@@ -1840,5 +1851,312 @@ export async function openDraft(ctx, { authuser = 0, subject, targetId } = {}) {
     };
   } finally {
     if (owned && !opened) ctx.session.Target.closeTarget({ targetId }).catch(() => {});
+  }
+}
+
+// archiveOrTrashThreads: batch archive/trash in ONE background tab. With focus emulation on, Gmail
+// renders and takes trusted clicks while the tab stays hidden, so nothing here may front a tab.
+// Opening a thread marks it read, which is a write: dryRun never opens one.
+
+// never-trash file: `addr`, `@domain` (and subdomains), `!addr` / `!@domain` exceptions,
+// `subject:text`; `#` starts a comment. Any other line, or no protecting line, makes it unusable.
+function parseNeverTrash(text) {
+  const rules = { protect: [], except: [], subjects: [] };
+  for (const raw of String(text).split("\n")) {
+    const line = raw.split("#")[0].trim().toLowerCase();
+    if (!line) continue;
+    if (line.startsWith("subject:")) {
+      const subject = line.slice("subject:".length).trim();
+      if (!subject) throw new Error("never-trash: empty subject pattern");
+      rules.subjects.push(subject);
+      continue;
+    }
+    const pattern = line.replace(/^!\s*/, "");
+    if (!/^[^\s@*<>,;!]*@[^\s@*<>,;!]+$/.test(pattern)) throw new Error("never-trash: malformed line");
+    (line.startsWith("!") ? rules.except : rules.protect).push(pattern);
+  }
+  if (!rules.protect.length) throw new Error("never-trash: no protected sender");
+  return rules;
+}
+
+function loadNeverTrash(file) {
+  const full = file.startsWith("~/") ? path.join(os.homedir(), file.slice(2)) : file;
+  return parseNeverTrash(fs.readFileSync(full, "utf8"));
+}
+
+// Why this thread must not be trashed, or "". An exception lifts a sender rule, never a subject rule.
+function trashRefusal(rules, { senders, subject }) {
+  const addresses = senders.map((s) => String(s || "").trim().toLowerCase());
+  if (!addresses.length || !addresses.every((a) => /^[^\s@<>]+@[^\s@<>]+$/.test(a))) return "sender_unresolved";
+  const hit = (address) => (pattern) => {
+    if (!pattern.startsWith("@")) return address === pattern;
+    const domain = address.split("@")[1];
+    return domain === pattern.slice(1) || domain.endsWith(`.${pattern.slice(1)}`);
+  };
+  const isProtected = addresses.some((a) => rules.protect.some(hit(a)) && !rules.except.some(hit(a)));
+  const text = String(subject || "").toLowerCase();
+  return isProtected || rules.subjects.some((s) => text.includes(s)) ? "protected_never_trash" : "";
+}
+
+const HAS_BOX_JS = "(el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }";
+
+const INBOX_STATE_JS = `JSON.stringify((() => {
+  const hasBox = ${HAS_BOX_JS};
+  return {
+    account: ${SIGNED_IN_EMAIL_JS},
+    ranges: [...new Set([...document.querySelectorAll('span.Dj')].filter(hasBox).map((el) => el.textContent.trim()))],
+    empty: /No conversations in|Your Primary tab is empty|Your inbox is empty|No new mail/i.test(
+      [...document.querySelectorAll('[role=main]')].filter(hasBox).map((el) => el.textContent).join(' ')),
+    rows: ${LIST_ROWS_JS},
+  };
+})())`;
+
+// Every message's From cell in the print view. null when the page's own "N messages" count does not
+// match the messages found: then some sender is unknown.
+const PRINT_SENDERS_JS = `JSON.stringify((() => {
+  const tables = [...document.querySelectorAll('table.message')];
+  const counts = new Set([...document.querySelectorAll('body *')]
+    .filter((el) => !el.closest('table.message'))
+    .map((el) => (el.textContent.trim().match(/^(\\d+) messages?$/) || [])[1])
+    .filter(Boolean));
+  if (!tables.length || counts.size !== 1 || !counts.has(String(tables.length))) return null;
+  return tables.map((table) => {
+    const cell = table.querySelector('td');
+    return cell ? cell.textContent.trim() : '';
+  });
+})())`;
+
+// Gmail's own action codes for the open-thread toolbar; the English name must agree.
+const MOVE_BUTTON = { archive: { act: "7", name: "Archive" }, trash: { act: "10", name: "Delete" } };
+
+function threadMoveStateJs(action) {
+  const { act, name } = MOVE_BUTTON[action];
+  return `JSON.stringify((() => {
+    const hasBox = ${HAS_BOX_JS};
+    const buttons = [...document.querySelectorAll('[act="${act}"]')].filter((el) => el.closest('[gh=mtb]') && hasBox(el)
+      && el.getAttribute('aria-disabled') !== 'true'
+      && ['title', 'aria-label', 'data-tooltip'].some((attr) => el.getAttribute(attr) === '${name}'));
+    let rect = null;
+    if (buttons.length === 1) {
+      const r = buttons[0].getBoundingClientRect();
+      const top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      if (top && buttons[0].contains(top)) rect = { x: r.x, y: r.y, width: r.width, height: r.height };
+    }
+    return {
+      account: ${SIGNED_IN_EMAIL_JS},
+      ids: [...document.querySelectorAll('h2[data-legacy-thread-id]')].filter(hasBox).map((el) => el.getAttribute('data-legacy-thread-id')),
+      senders: [...document.querySelectorAll('span.gD[email]')].filter(hasBox).map((el) => el.getAttribute('email')),
+      rect,
+    };
+  })())`;
+}
+
+// Last state read, with ok = whether accept() passed before the deadline. Reads that fail while the
+// page is navigating count as "not yet".
+async function pollState(tab, expression, accept, timeoutMs, intervalMs = 200) {
+  const deadline = Date.now() + timeoutMs * _timing.scale;
+  let state;
+  do {
+    try { state = JSON.parse((await evaluate(tab, expression)) || "null"); } catch { state = null; }
+    if (state && accept(state)) return { ok: true, state };
+    await wait(intervalMs);
+  } while (Date.now() < deadline);
+  return { ok: false, state };
+}
+
+async function navigateTab(tab, url) {
+  let nav = await tab.send("Page.navigate", { url });
+  // Helium sometimes aborts the first navigation of a new tab.
+  if (nav && nav.errorText === "net::ERR_ABORTED") nav = await tab.send("Page.navigate", { url });
+  if (nav && nav.errorText) throw new Error(`archiveOrTrashThreads: navigation failed (${nav.errorText})`);
+}
+
+const sameEmail = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+function assertAccount(found, expectedEmail) {
+  if (!found) throw new Error("archiveOrTrashThreads: cannot read the signed-in account");
+  if (!sameEmail(found, expectedEmail)) throw new Error("archiveOrTrashThreads: signed-in account does not match expectedEmail");
+}
+
+// Full fresh load of the inbox (through about:blank, so the rows come from the server and not from
+// the page's optimistic state), account check, then every page until Gmail's own range says done.
+async function readInboxFresh(tab, { authuser, expectedEmail, maxPages }) {
+  await navigateTab(tab, "about:blank");
+  await navigateTab(tab, `https://mail.google.com/mail/u/${authuser}/#inbox`);
+  const { state: first } = await pollState(tab, INBOX_STATE_JS, (s) => s.account && (s.rows.length || s.empty || !sameEmail(s.account, expectedEmail)), 45000);
+  assertAccount(first && first.account, expectedEmail);
+
+  const threads = new Map();
+  let last = 0;
+  for (let pageNo = 1; pageNo <= maxPages; pageNo++) {
+    if (pageNo > 1) await evaluate(tab, `location.hash = ${JSON.stringify(`#inbox/p${pageNo}`)}`);
+    let range = null;
+    const { ok, state } = await pollState(tab, INBOX_STATE_JS, (s) => {
+      if (pageNo === 1 && s.empty && !s.rows.length) return true;
+      const m = s.ranges.length === 1 && s.ranges[0].replace(/[,.\s]/g, "").match(/^(\d+)[-\u2013](\d+)of(\d+)?/);
+      range = m && { lo: +m[1], hi: +m[2], total: m[3] ? +m[3] : Infinity };
+      return range && range.lo === last + 1 && s.rows.length === range.hi - range.lo + 1;
+    }, 20000);
+    if (!ok) throw new Error(`archiveOrTrashThreads: inbox page ${pageNo} did not settle`);
+    for (const row of state.rows) threads.set(row.id, row);
+    if (!state.rows.length || range.hi >= range.total) return { threads, complete: true };
+    last = range.hi;
+  }
+  return { threads, complete: false };
+}
+
+// The sender of every message in the thread, from the print view (it does not mark the thread read).
+async function readThreadSenders(tab, { authuser, id }) {
+  await navigateTab(tab, `https://mail.google.com/mail/u/${authuser}/?ui=2&view=pt&search=all&th=${id}`);
+  const { state } = await pollState(tab, PRINT_SENDERS_JS, () => true, 20000);
+  return (state || []).flatMap((from) => {
+    const angled = [...from.matchAll(/<([^<>\s]+@[^<>\s]+)>/g)].map((m) => m[1]);
+    return angled.length ? angled : [from]; // a From without an address makes trashRefusal refuse
+  });
+}
+
+// Watches this tab's POST /sync/u/<n>/i/s. Opening a thread also posts there (mark as read, plus
+// empty polls), so a request counts only when its body names the thread and the label the move
+// changes: ^i (inbox) for archive, ^k (trash) for trash.
+async function watchMoveSync(ctx, tab, authuser) {
+  const sid = tab.page.scope.sessionId;
+  const syncUrl = new RegExp(`^https://mail\\.google\\.com/sync/u/${authuser}/i/s(?:[/?#]|$)`);
+  let armed = null;
+  const off = ctx.browser.session.onEvent((method, params, sessionId) => {
+    if (sessionId !== sid || !armed) return;
+    if (method === "Network.requestWillBeSent") {
+      const { method: verb, url, postData = "" } = params.request;
+      if (verb === "POST" && syncUrl.test(url) && postData.includes(armed.thread) && postData.includes(armed.label)) armed.requests.set(params.requestId, 0);
+    } else if (method === "Network.responseReceived" && armed.requests.has(params.requestId)) {
+      armed.requests.set(params.requestId, params.response.status);
+    } else if (method === "Network.loadingFinished" && armed.requests.has(params.requestId)) {
+      const status = armed.requests.get(params.requestId);
+      if (status >= 200 && status < 300) armed.done = true;
+    }
+  });
+  try { await tab.send("Network.enable"); } catch (e) { off(); throw e; }
+  return {
+    off,
+    arm: ({ id, action }) => {
+      armed = { thread: BigInt(`0x${id}`).toString(), label: action === "trash" ? '"^k"' : '"^i"', requests: new Map(), done: false };
+    },
+    flushed: async () => {
+      const deadline = Date.now() + 20000 * _timing.scale;
+      while (!armed.done && Date.now() < deadline) await wait(100);
+      return armed.done;
+    },
+  };
+}
+
+function checkMoves(moves) {
+  if (!Array.isArray(moves)) throw new Error("archiveOrTrashThreads: moves must be an array of {id, action}");
+  const seen = new Set();
+  return moves.map((move) => {
+    const { id, action } = move || {};
+    if (typeof id !== "string" || !/^[0-9a-f]{10,16}$/i.test(id)) throw new Error("archiveOrTrashThreads: every move needs the legacy hex thread id");
+    if (action !== "archive" && action !== "trash") throw new Error('archiveOrTrashThreads: action must be "archive" or "trash"');
+    const key = id.toLowerCase();
+    if (seen.has(key)) throw new Error(`archiveOrTrashThreads: duplicate thread id ${key}`);
+    seen.add(key);
+    return { id: key, action };
+  });
+}
+
+const INBOX_MAX_PAGES = 10;
+
+export async function archiveOrTrashThreads(ctx, { authuser = 0, expectedEmail, moves = [], dryRun = false, neverTrashPath = "~/.config/chonky/never-trash.txt" } = {}) {
+  if (typeof expectedEmail !== "string" || !expectedEmail.trim()) throw new Error("archiveOrTrashThreads: expectedEmail is required");
+  if (!Number.isInteger(authuser) || authuser < 0) throw new Error("archiveOrTrashThreads: authuser must be a slot number");
+  if (typeof dryRun !== "boolean") throw new Error("archiveOrTrashThreads: dryRun must be true or false");
+  const wanted = checkMoves(moves);
+  const moved = [], refused = [], skipped = [];
+  if (!wanted.length) return { dryRun, moved, refused, skipped };
+
+  let rules = null;
+  if (wanted.some((m) => m.action === "trash")) {
+    try { rules = loadNeverTrash(neverTrashPath); } catch { /* unusable list: every trash is refused below */ }
+  }
+
+  const { targetId } = await ctx.session.Target.createTarget({ url: "about:blank", background: true });
+  let sync = null;
+  try {
+    const tab = await attachTab(ctx, targetId);
+    await tab.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+    // The print view calls window.print(). A "leave page?" dialog would hang the tab and could
+    // front it; a write it would have protected shows up as still in the inbox in the recount.
+    await tab.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: "window.print=function(){};window.addEventListener('beforeunload',function(e){e.stopImmediatePropagation()},true)",
+    });
+
+    const before = await readInboxFresh(tab, { authuser, expectedEmail, maxPages: INBOX_MAX_PAGES });
+    const allowed = [];
+    let onPrintView = false;
+    for (const move of wanted) {
+      const row = before.threads.get(move.id);
+      if (!row) { skipped.push({ ...move, reason: "not_in_inbox" }); continue; }
+      if (move.action === "trash") {
+        let reason = rules ? trashRefusal(rules, { senders: [row.from], subject: row.subject }) : "never_trash_unusable";
+        if (!reason) {
+          onPrintView = true;
+          reason = trashRefusal(rules, { senders: await readThreadSenders(tab, { authuser, id: move.id }), subject: row.subject });
+        }
+        if (reason) { refused.push({ ...move, reason }); continue; }
+      }
+      allowed.push(move);
+    }
+    if (dryRun) return { dryRun, moved, planned: allowed, refused, skipped, inboxComplete: before.complete };
+    if (!allowed.length) return { dryRun, moved, refused, skipped, inboxComplete: before.complete };
+
+    if (onPrintView) {
+      await navigateTab(tab, `https://mail.google.com/mail/u/${authuser}/#inbox`);
+      await pollState(tab, INBOX_STATE_JS, (s) => s.account && s.rows.length, 45000);
+    }
+    sync = await watchMoveSync(ctx, tab, authuser);
+
+    const clicked = [];
+    let stop = "", error = "";
+    for (const move of allowed) {
+      if (stop) { skipped.push({ ...move, reason: "not_attempted" }); continue; }
+      try {
+        const isTrash = move.action === "trash";
+        await evaluate(tab, `location.hash = ${JSON.stringify(`#inbox/${move.id}`)}`);
+        // Exactly this thread on screen: after a move Gmail may auto-advance into another one.
+        const isReady = (s) => s.ids.length === 1 && s.ids[0] === move.id && s.rect && (!isTrash || s.senders.length);
+        const { ok, state } = await pollState(tab, threadMoveStateJs(move.action), isReady, 20000);
+        if (!ok) { skipped.push({ ...move, reason: "thread_not_ready" }); continue; }
+        assertAccount(state.account, expectedEmail);
+        // A protected sender may have replied since the print view was read.
+        const late = isTrash && trashRefusal(rules, { senders: state.senders, subject: before.threads.get(move.id).subject });
+        if (late) { refused.push({ ...move, reason: late }); continue; }
+        sync.arm(move);
+        clicked.push(move);
+        await clickRect(tab, state.rect);
+        if (!(await sync.flushed())) stop = "sync_not_confirmed";
+      } catch (e) {
+        if (!clicked.length) throw e;
+        stop = "move_failed";
+        error = e.message;
+        if (!clicked.includes(move)) skipped.push({ ...move, reason: "not_attempted" });
+      }
+    }
+    if (!clicked.length) return { dryRun, moved, refused, skipped, inboxComplete: before.complete };
+
+    // From here a write may have happened, so report instead of throwing.
+    let after;
+    try {
+      // One page more than the snapshot: new mail can push the snapshot's last rows down.
+      after = await readInboxFresh(tab, { authuser, expectedEmail, maxPages: INBOX_MAX_PAGES + 1 });
+    } catch (e) {
+      return { stop: "recount_failed", error: error || e.message, dryRun, moved, unconfirmed: clicked, lost: [], refused, skipped, inboxComplete: false };
+    }
+    const unconfirmed = [];
+    for (const move of clicked) (after.threads.has(move.id) ? unconfirmed : moved).push(move);
+    const lost = [...before.threads.keys()].filter((id) => !after.threads.has(id) && !clicked.some((m) => m.id === id));
+    if (lost.length) stop = "other_inbox_threads_lost";
+    else if (unconfirmed.length) stop = "unconfirmed_moves";
+    return { ...(stop && { stop }), ...(error && { error }), dryRun, moved, unconfirmed, lost, refused, skipped, inboxComplete: before.complete && after.complete };
+  } finally {
+    if (sync) sync.off();
+    try { await ctx.session.Target.closeTarget({ targetId }); } catch { /* already gone */ }
   }
 }

@@ -11,6 +11,7 @@ import {
   _testPageJs,
   _timing,
   accountEmail,
+  archiveOrTrashThreads,
   composeDraft,
   exportThread,
   listInbox,
@@ -882,4 +883,234 @@ test("in-page attachmentUploadStateJs and FIND_SEND_BUTTON_JS match Gmail upload
   const foundRect = JSON.parse(vm.runInNewContext(_testPageJs.FIND_SEND_BUTTON_JS, { document: domEl({ tag: "body", children: [offscreenSend] }) }));
   assert.deepEqual(offscreenSend.scrollCalls, [{ block: "center", behavior: "instant" }]);
   assert.deepEqual(foundRect, { x: 24, y: 390, width: 76, height: 36 });
+});
+
+// archiveOrTrashThreads runs against a fake Gmail: it answers the in-page reads by their text, keeps
+// a server-side inbox, and posts Gmail's sync requests as CDP events after a click.
+const ME = "me@example.com";
+const ID = { shop: "1a00000000000001", bank: "1a00000000000002", promo: "1a00000000000003", keep: "1a00000000000004" };
+const NEVER_TRASH = "# protected\n@bank.example\nboss@example.org # inline\n\nsubject:Invoice\n!promo@mail.bank.example\n";
+const neverTrashFile = (text = NEVER_TRASH) => {
+  const file = path.join(tmp(), "never-trash.txt");
+  fs.writeFileSync(file, text);
+  return file;
+};
+
+function fakeGmail({ account = ME, inbox, printSenders = {}, lateSenders = {}, sync = "ok", loseOnClick = [], failRecount = false, failAttach = false, ranges } = {}) {
+  let server = inbox || [
+    { id: ID.shop, from: "news@shop.example", subject: "Sale" },
+    { id: ID.bank, from: "alerts@mail.bank.example", subject: "Notice" },
+    { id: ID.promo, from: "promo@mail.bank.example", subject: "Offers" },
+    { id: ID.keep, from: "friend@example.net", subject: "Hi" },
+  ];
+  const log = [], listeners = new Set(), clicks = [];
+  let url = "", open = "", action = "", loads = 0, requestNo = 0;
+  const emit = (method, params) => { for (const fn of listeners) fn(method, params, "S1"); };
+  const post = (postData, status = 200) => {
+    const requestId = `r${++requestNo}`;
+    emit("Network.requestWillBeSent", { requestId, request: { method: "POST", url: "https://mail.google.com/sync/u/0/i/s?hl=en&c=1", postData } });
+    emit("Network.responseReceived", { requestId, response: { status } });
+    emit("Network.loadingFinished", { requestId });
+  };
+  const evaluateJs = (expr) => {
+    if (expr.startsWith("location.hash = ")) { open = expr.match(/#inbox\/([0-9a-f]{16})/)?.[1] || ""; return undefined; }
+    if (expr.includes("table.message")) {
+      const id = url.match(/th=([0-9a-f]+)/)[1];
+      return JSON.stringify(id in printSenders ? printSenders[id] : [`Name <${server.find((r) => r.id === id).from}>`]);
+    }
+    if (expr.includes("h2[data-legacy-thread-id]")) {
+      action = expr.includes('[act="10"]') ? "trash" : "archive";
+      const row = server.find((r) => r.id === open);
+      return JSON.stringify({ account, ids: row ? [open] : [], senders: row ? lateSenders[open] || [row.from] : [], rect: { x: 10, y: 20, width: 20, height: 20 } });
+    }
+    if (expr.includes("span.Dj")) {
+      if (failRecount && loads > 1) return JSON.stringify({ account: "", ranges: [], empty: false, rows: [] });
+      return JSON.stringify({ account, ranges: ranges || [`1\u2013${server.length} of ${server.length}`], empty: !server.length, rows: server });
+    }
+    throw new Error(`unexpected expression: ${expr.slice(0, 80)}`);
+  };
+  const cdp = async (method, params) => {
+    log.push([method, params]);
+    if (method === "Runtime.evaluate") return { result: { value: evaluateJs(params.expression) } };
+    if (method === "Page.navigate") { url = params.url; if (url.endsWith("#inbox")) loads++; }
+    if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+      clicks.push(`${action}:${open}`);
+      const thread = `thread-f:${BigInt(`0x${open}`)}`;
+      post("[null,[0]]");
+      post(`["${thread}",["^o"],["^u"]]`);
+      if (sync !== "ok") { if (sync === "http-500") post(`["${thread}",["^a"],["^i","^k"]]`, 500); return {}; }
+      server = server.filter((r) => r.id !== open && !loseOnClick.includes(r.id));
+      post(action === "trash" ? `["${thread}",["^k"],["^i"]]` : `["${thread}",["^a"],["^i","^k"]]`);
+    }
+    return {};
+  };
+  const target = (name) => async (params) => { log.push([`Target.${name}`, params]); return { targetId: "T1" }; };
+  return {
+    log, clicks, listeners,
+    session: { Target: { createTarget: target("createTarget"), closeTarget: target("closeTarget"), activateTarget: target("activateTarget") } },
+    browser: { session: { onEvent: (fn) => { listeners.add(fn); return () => listeners.delete(fn); } } },
+    attachPage: async () => { if (failAttach) throw new Error("attach failed"); return { scope: { sessionId: "S1" }, cdp }; },
+  };
+}
+
+// Holds for every run that opened a tab: one hidden tab, never fronted, closed last, no listener left.
+function assertBackgroundOnly(ctx) {
+  const m = methods(ctx);
+  assert.deepEqual(ctx.log.filter(([x]) => x === "Target.createTarget").map(([, p]) => p), [{ url: "about:blank", background: true }]);
+  assert.ok(!m.includes("Page.bringToFront") && !m.includes("Target.activateTarget"));
+  assert.ok(!ctx.log.some(([, p]) => p && p.background === false));
+  assert.deepEqual(ctx.log.at(-1), ["Target.closeTarget", { targetId: "T1" }]);
+  assert.equal(ctx.listeners.size, 0);
+  assert.ok(!ctx.log.some(([, p]) => /#(all|trash|search)/.test(p?.url || p?.expression?.match(/^location\.hash = .*/)?.[0] || "")));
+}
+const inboxLoads = (ctx) => ctx.log.filter(([m, p]) => m === "Page.navigate" && p.url.endsWith("/#inbox")).length;
+
+test("archiveOrTrashThreads archives and trashes in one hidden tab and confirms with one fresh recount", async () => {
+  const ctx = fakeGmail();
+  const moves = [{ id: ID.bank, action: "archive" }, { id: ID.shop.toUpperCase(), action: "trash" }];
+  const out = await archiveOrTrashThreads(ctx, { expectedEmail: " ME@Example.com ", moves, neverTrashPath: neverTrashFile() });
+  assert.deepEqual(out, {
+    dryRun: false, moved: [{ id: ID.bank, action: "archive" }, { id: ID.shop, action: "trash" }],
+    unconfirmed: [], lost: [], refused: [], skipped: [], inboxComplete: true,
+  });
+  assert.deepEqual(ctx.clicks, [`archive:${ID.bank}`, `trash:${ID.shop}`]);
+  assertBackgroundOnly(ctx);
+  const m = methods(ctx);
+  assert.deepEqual(ctx.log.find(([x]) => x === "Emulation.setFocusEmulationEnabled")[1], { enabled: true });
+  assert.ok(m.indexOf("Emulation.setFocusEmulationEnabled") < m.indexOf("Page.navigate"));
+  const afterClicks = ctx.log.slice(m.lastIndexOf("Input.dispatchMouseEvent")).filter(([x]) => x === "Page.navigate").map(([, p]) => p.url);
+  assert.deepEqual(afterClicks, ["about:blank", "https://mail.google.com/mail/u/0/#inbox"]);
+
+  const archiveOnly = fakeGmail();
+  await archiveOrTrashThreads(archiveOnly, { expectedEmail: ME, moves: [{ id: ID.shop, action: "archive" }], neverTrashPath: "/nonexistent" });
+  assert.equal(inboxLoads(archiveOnly), 2, "one snapshot, one recount");
+});
+
+test("archiveOrTrashThreads dryRun runs every check, opens no thread, clicks nothing and closes its tab", async () => {
+  const ctx = fakeGmail();
+  const moves = [{ id: ID.shop, action: "trash" }, { id: ID.bank, action: "trash" }, { id: ID.keep, action: "archive" }, { id: "1a000000000000ff", action: "archive" }];
+  const out = await archiveOrTrashThreads(ctx, { expectedEmail: ME, moves, dryRun: true, neverTrashPath: neverTrashFile() });
+  assert.deepEqual(out, {
+    dryRun: true, moved: [], planned: [moves[0], moves[2]],
+    refused: [{ ...moves[1], reason: "protected_never_trash" }], skipped: [{ ...moves[3], reason: "not_in_inbox" }], inboxComplete: true,
+  });
+  assert.deepEqual(ctx.clicks, []);
+  assert.ok(!methods(ctx).some((m) => m.startsWith("Input.")));
+  assert.ok(!ctx.log.some(([, p]) => p?.expression?.startsWith("location.hash")), "opening a thread would mark it read");
+  assertBackgroundOnly(ctx);
+  await assert.rejects(archiveOrTrashThreads(fakeGmail({ account: "other@example.com" }), { expectedEmail: ME, moves, dryRun: true }), /does not match/);
+});
+
+test("archiveOrTrashThreads refuses a wrong or unreadable account with zero clicks, and bad input before any tab", async () => {
+  const moves = [{ id: ID.shop, action: "archive" }];
+  for (const [account, error] of [["other@example.com", /does not match/], ["", /cannot read/], [`x${ME}`, /does not match/]]) {
+    const ctx = fakeGmail({ account });
+    await assert.rejects(archiveOrTrashThreads(ctx, { expectedEmail: ME, moves }), error);
+    assert.deepEqual(ctx.clicks, []);
+    assertBackgroundOnly(ctx);
+  }
+  const bad = [
+    [{ moves }, /expectedEmail is required/],
+    [{ expectedEmail: "  ", moves }, /expectedEmail is required/],
+    [{ expectedEmail: ME, moves: "x" }, /must be an array/],
+    [{ expectedEmail: ME, moves: [...moves, { id: ID.bank, action: "delete" }] }, /action must be/],
+    [{ expectedEmail: ME, moves: [{ id: "", action: "archive" }] }, /hex thread id/],
+    [{ expectedEmail: ME, moves: [null] }, /hex thread id/],
+    [{ expectedEmail: ME, moves: [...moves, { id: ID.shop, action: "trash" }] }, /duplicate/],
+    [{ expectedEmail: ME, moves, dryRun: "true" }, /dryRun/],
+    [{ expectedEmail: ME, moves, authuser: "0" }, /authuser/],
+  ];
+  for (const [args, error] of bad) {
+    const ctx = fakeGmail();
+    await assert.rejects(archiveOrTrashThreads(ctx, args), error);
+    assert.deepEqual(ctx.log, []);
+  }
+  const none = fakeGmail();
+  assert.deepEqual(await archiveOrTrashThreads(none, { expectedEmail: ME, moves: [] }), { dryRun: false, moved: [], refused: [], skipped: [] });
+  assert.deepEqual(none.log, []);
+});
+
+test("archiveOrTrashThreads refuses a protected or unresolved trash and still makes the safe moves", async () => {
+  const run = (opts, moves, neverTrashPath = neverTrashFile()) => {
+    const ctx = fakeGmail(opts);
+    return archiveOrTrashThreads(ctx, { expectedEmail: ME, moves, neverTrashPath }).then((out) => { assertBackgroundOnly(ctx); return { out, ctx }; });
+  };
+  const trash = (id) => ({ id, action: "trash" });
+
+  const mixed = await run({}, [trash(ID.bank), trash(ID.promo)]);
+  assert.deepEqual(mixed.out.refused, [{ ...trash(ID.bank), reason: "protected_never_trash" }]);
+  assert.deepEqual(mixed.out.moved, [trash(ID.promo)], "the ! exception may be trashed");
+  assert.deepEqual(mixed.ctx.clicks, [`trash:${ID.promo}`]);
+
+  const refusals = [
+    [{ printSenders: { [ID.shop]: ["Shop <news@shop.example>", "Boss <boss@example.org>"] } }, "protected_never_trash"],
+    [{ printSenders: { [ID.shop]: null } }, "sender_unresolved"],
+    [{ printSenders: { [ID.shop]: ["Shop"] } }, "sender_unresolved"],
+    [{ inbox: [{ id: ID.shop, from: "", subject: "Sale" }] }, "sender_unresolved"],
+    [{ inbox: [{ id: ID.shop, from: "news@shop.example", subject: "Your INVOICE" }] }, "protected_never_trash"],
+    [{ lateSenders: { [ID.shop]: ["news@shop.example", "x@bank.example"] } }, "protected_never_trash"],
+  ];
+  for (const [opts, reason] of refusals) {
+    const { out, ctx } = await run(opts, [trash(ID.shop)]);
+    assert.deepEqual(out.refused, [{ ...trash(ID.shop), reason }]);
+    assert.deepEqual(ctx.clicks, []);
+  }
+
+  for (const file of ["/nonexistent/never-trash.txt", neverTrashFile("# empty\n"), neverTrashFile("*@bank.example\n")]) {
+    const { out, ctx } = await run({}, [trash(ID.shop), { id: ID.bank, action: "archive" }], file);
+    assert.deepEqual(out.refused, [{ ...trash(ID.shop), reason: "never_trash_unusable" }]);
+    assert.deepEqual(ctx.clicks, [`archive:${ID.bank}`]);
+  }
+});
+
+test("never-trash rules: subdomains match, lookalike domains do not, an exception never lifts a subject rule", () => {
+  const rules = _testHelpers.parseNeverTrash(NEVER_TRASH);
+  const why = (from, subject = "Hi") => _testHelpers.trashRefusal(rules, { senders: [from], subject });
+  assert.equal(why("a@bank.example"), "protected_never_trash");
+  assert.equal(why("A@Deep.Mail.Bank.example"), "protected_never_trash");
+  assert.equal(why("boss@example.org"), "protected_never_trash");
+  assert.equal(why("a@notbank.example"), "");
+  assert.equal(why("other@example.org"), "");
+  assert.equal(why("promo@mail.bank.example"), "");
+  assert.equal(why("promo@mail.bank.example", "invoice 12"), "protected_never_trash");
+  assert.equal(_testHelpers.trashRefusal(rules, { senders: [], subject: "" }), "sender_unresolved");
+});
+
+test("archiveOrTrashThreads stops the batch when the sync is not confirmed, and reports what the recount shows", async () => {
+  const moves = [{ id: ID.shop, action: "archive" }, { id: ID.keep, action: "archive" }];
+  for (const sync of ["read-flush-only", "http-500"]) {
+    const ctx = fakeGmail({ sync });
+    const out = await archiveOrTrashThreads(ctx, { expectedEmail: ME, moves });
+    assert.equal(out.stop, "unconfirmed_moves");
+    assert.deepEqual([out.moved, out.unconfirmed, out.skipped], [[], [moves[0]], [{ ...moves[1], reason: "not_attempted" }]]);
+    assert.deepEqual(ctx.clicks, [`archive:${ID.shop}`]);
+    assertBackgroundOnly(ctx);
+  }
+  const lost = fakeGmail({ loseOnClick: [ID.bank] });
+  const out = await archiveOrTrashThreads(lost, { expectedEmail: ME, moves: [moves[0]] });
+  assert.deepEqual([out.stop, out.lost, out.moved], ["other_inbox_threads_lost", [ID.bank], [moves[0]]]);
+
+  const blind = fakeGmail({ failRecount: true });
+  const failed = await archiveOrTrashThreads(blind, { expectedEmail: ME, moves: [moves[0]] });
+  assert.deepEqual([failed.stop, failed.moved, failed.unconfirmed], ["recount_failed", [], [moves[0]]]);
+  assertBackgroundOnly(blind);
+});
+
+test("archiveOrTrashThreads closes its tab when attach throws or the inbox never settles", async () => {
+  const moves = [{ id: ID.shop, action: "archive" }];
+  for (const [opts, error] of [[{ failAttach: true }, /attach failed/], [{ ranges: ["1\u20139 of 9"] }, /did not settle/]]) {
+    const ctx = fakeGmail(opts);
+    await assert.rejects(archiveOrTrashThreads(ctx, { expectedEmail: ME, moves }), error);
+    assert.deepEqual(ctx.clicks, []);
+    assertBackgroundOnly(ctx);
+  }
+});
+
+test("signed-in account is read from the account button only, never from a message label", () => {
+  const account = (children) => vm.runInNewContext(_testPageJs.SIGNED_IN_EMAIL_JS, {
+    document: { querySelector: (s) => (s === 'a[href*="SignOutOptions"]' ? children.find((c) => c.getAttribute("href")?.includes("SignOutOptions")) || null : null) },
+  });
+  const message = domEl({ tag: "a", attrs: { "aria-label": "From (attacker@example.net)" } });
+  assert.equal(account([message]), "");
+  assert.equal(account([message, domEl({ tag: "a", attrs: { href: "https://accounts.google.com/SignOutOptions?x=1", "aria-label": "Google Account: Me Example\n(me@example.com), Google membership" } })]), ME);
 });

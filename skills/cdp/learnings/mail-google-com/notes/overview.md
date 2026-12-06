@@ -195,6 +195,25 @@ await learnings("mail-google-com", "forwardMessage", { query: "subject:\"Invoice
 - **A compose in a hidden tab may not save.** `composeDraft` then `saveDraftNow` left no draft while the tab reported `visibilityState: hidden`. A second run with focus emulation on, a kept body space and a longer wait did save. Cause unknown: the hidden tab, the net-zero space plus Backspace edit, or closing about 6s after the save. Confirm with `searchRows` (`in:drafts`) before closing the tab.
 - **Live status.** `exportThread` ran live on a one-message newsletter, by `query` and by `threadId`. `openDraft` ran live end to end on a throwaway standalone draft (open and readback), and to `no-draft-row` on a missing subject.
 
+## Archive or trash in the background (`archiveOrTrashThreads`)
+
+```js
+await learnings("mail-google-com", "archiveOrTrashThreads", {
+  authuser: 0, expectedEmail: "user@example.com", dryRun: true,
+  moves: [{ id: "<legacy hex id from listInbox>", action: "archive" }, { id: "<id>", action: "trash" }],
+})
+// -> { dryRun, moved, planned, refused, skipped, inboxComplete }; run again with dryRun: false to move
+```
+
+- **Focus emulation replaces the foreground tab.** In a `background: true` tab with `Emulation.setFocusEmulationEnabled`, Gmail reports `visible`, renders the inbox in about 1.5 s, opens `#inbox/<id>` by hash, and takes a trusted `Input.dispatchMouseEvent` click. No `Page.bringToFront`, no `Target.activateTarget`.
+- **Opening a thread is a write.** Gmail posts a mark-as-read to `/sync/u/<n>/i/s` a few seconds later, next to empty polls on the same path. So "a sync POST finished" does not prove a move. The tool waits for a 2xx POST whose body holds the thread's decimal id and the moved label (`"^i"` for archive, `"^k"` for trash).
+- **Read `stop`.** A run that clicked something returns a result instead of throwing. `unconfirmed_moves`, `other_inbox_threads_lost` and `recount_failed` need a look at the mailbox. `sync_not_confirmed` means the rest of the batch was not attempted. Someone else archiving mail during the run also shows up in `lost`.
+- **The recount is a fresh load** of `#inbox` through `about:blank`, because the open page drops the row before the server has the change. It covers the same view as `listInbox`, up to 500 threads; `inboxComplete: false` means the inbox was longer.
+- **Trash checks every message's sender** through the print view, which left an unread thread unread. `subject:` lines in the never-trash file protect too, and a `!` exception does not lift them. Archive ignores the file.
+- **Toolbar buttons** are `[act="7"]` (Archive) and `[act="10"]` (Delete) with the English title. Another UI language skips every move as `thread_not_ready`.
+- **Pace:** about 2 s for a dry run and about 12 s for one archive, most of it Gmail's own delay before it posts the change.
+- **Live status.** One archive ran live on Helium over the debug port while another app stayed frontmost. Dry runs also passed over the extension relay. Trash has not run live: its click and `"^k"` match are covered by the offline tests only.
+
 ## Concurrency
 
 The harness REPL server is one long-lived process shared by every Claude session on the machine, and its active-session pointer is global. A tool that moved that pointer to its tab and then made plain `session.X(...)` calls raced other sessions: one session's `Page.navigate` landed in another session's draft tab, and `setBodyAboveSignature`, `replaceAttachments` and `replyInThread` hung or acted on the wrong tab.

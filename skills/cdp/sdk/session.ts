@@ -363,12 +363,26 @@ export class Session implements Transport {
     const errors: string[] = [];
     for (const b of browsers) {
       if (transport === 'auto' && this.takeExtensionIfPresent()) return;
+      const allow = { autoAllow: this.autoAllow, name: b.name, autoAllowDelayMs };
       try {
-        await this.openWs(b.wsUrl, timeoutMs, { autoAllow: this.autoAllow, name: b.name, autoAllowDelayMs });
+        await this.openWs(b.wsUrl, timeoutMs, allow);
         return;
       } catch (e) {
         if (this.isConnected() && this.transportName === 'extension') return;
-        const msg = e instanceof Error ? e.message : String(e);
+        let msg = e instanceof Error ? e.message : String(e);
+        // DevToolsActivePort can go stale (e.g. Helium with --remote-debugging-port
+        // never rewrites it): the live port still answers /json/version with the
+        // current browser UUID. Retry once with that URL, loopback only.
+        const fresh = await resolveWsUrlFromPort(b.port, '127.0.0.1');
+        if (fresh && fresh !== b.wsUrl) {
+          try {
+            await this.openWs(fresh, timeoutMs, allow);
+            return;
+          } catch (e2) {
+            if (this.isConnected() && this.transportName === 'extension') return;
+            msg += `; refreshed ${fresh}: ${e2 instanceof Error ? e2.message : String(e2)}`;
+          }
+        }
         errors.push(`  ${b.name} @ ${b.wsUrl}: ${msg}`);
       }
     }

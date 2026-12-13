@@ -363,12 +363,31 @@ export class Session implements Transport {
     const errors: string[] = [];
     for (const b of browsers) {
       if (transport === 'auto' && this.takeExtensionIfPresent()) return;
+      const allow = { autoAllow: this.autoAllow, name: b.name, autoAllowDelayMs };
       try {
-        await this.openWs(b.wsUrl, timeoutMs, { autoAllow: this.autoAllow, name: b.name, autoAllowDelayMs });
+        await this.openWs(b.wsUrl, timeoutMs, allow);
         return;
       } catch (e) {
         if (this.isConnected() && this.transportName === 'extension') return;
-        const msg = e instanceof Error ? e.message : String(e);
+        let msg = e instanceof Error ? e.message : String(e);
+        // DevToolsActivePort can go stale (e.g. Helium with --remote-debugging-port
+        // never rewrites it): the live port still answers /json/version with the
+        // current browser UUID. Retry once with that URL, loopback only.
+        // /json/version only: never detectBrowsers(), which could hand back a
+        // different profile's URL on a shared port. Bounded by timeoutMs.
+        const fresh = await fetchLoopbackWsUrlFromVersion(b.port, '127.0.0.1', timeoutMs);
+        // An extension wire adopted during the async lookup wins, as at the loop top.
+        if (this.isConnected() && this.transportName === 'extension') return;
+        if (transport === 'auto' && this.takeExtensionIfPresent()) return;
+        if (fresh && fresh !== b.wsUrl) {
+          try {
+            await this.openWs(fresh, timeoutMs, allow);
+            return;
+          } catch (e2) {
+            if (this.isConnected() && this.transportName === 'extension') return;
+            msg += `; refreshed ${fresh}: ${e2 instanceof Error ? e2.message : String(e2)}`;
+          }
+        }
         errors.push(`  ${b.name} @ ${b.wsUrl}: ${msg}`);
       }
     }
@@ -771,9 +790,12 @@ export async function resolveWsUrl(opts: ConnectOptions): Promise<string> {
   throw new Error('resolveWsUrl needs { wsUrl }, { profileDir }, or { port }. For auto-detect, call session.connect() directly.');
 }
 
-async function resolveWsUrlFromPort(port: number, host: string): Promise<string | undefined> {
+/** Ask `http://host:port/json/version` for the live browser WebSocket URL. No
+ *  detectBrowsers() fallback. Accepts only ws(s), no credentials, same port, and
+ *  the requested host (or loopback for loopback). `timeoutMs` aborts a stalled port. */
+async function fetchLoopbackWsUrlFromVersion(port: number, host: string, timeoutMs?: number): Promise<string | undefined> {
   try {
-    const resp = await fetch(`http://${host}:${port}/json/version`);
+    const resp = await fetch(`http://${host}:${port}/json/version`, timeoutMs === undefined ? undefined : { signal: AbortSignal.timeout(timeoutMs) });
     if (resp.ok) {
       const json: any = await resp.json();
       if (typeof json.webSocketDebuggerUrl === 'string') {
@@ -786,6 +808,12 @@ async function resolveWsUrlFromPort(port: number, host: string): Promise<string 
       }
     }
   } catch { /* /json/version not served (Chrome 144+, Dia, etc.) */ }
+  return undefined;
+}
+
+async function resolveWsUrlFromPort(port: number, host: string): Promise<string | undefined> {
+  const viaVersion = await fetchLoopbackWsUrlFromVersion(port, host);
+  if (viaVersion) return viaVersion;
   // A remote host failure must never fall back to a local browser on the same port.
   if (!['localhost', '127.0.0.1', '[::1]', '::1'].includes(host)) return undefined;
   const browsers = await detectBrowsers();
